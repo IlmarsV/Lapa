@@ -39,4 +39,28 @@ A paragraph with **bold**, *italic*, ==highlight==, `code` and a link to [[Other
 - last block
 NOTE
 printf -- '- links to [[Test note]] and references [[Test note#^call1]]\n' > "$V/5. Notes/Other note.md"
+SOON=$(date -v+3d +%F); LATER=$(date -v+20d +%F); PAST=$(date -v-9d +%F)
+printf -- '- from a year earlier\n- second line that year\n' > "$V/3. Daily Notes/2025-01-15.md"
+printf -- '- from two years earlier\n' > "$V/3. Daily Notes/2024-01-15.md"
+cat > "$V/5. Notes/Pipeline.md" <<NOTE
+- QBR with Globex #meeting
+  status:: Done
+  due:: $PAST
+- Kickoff with Initech #meeting
+  status:: Open
+  due:: $SOON
+- Pricing review with Umbrella #meeting
+  status:: Waiting
+  due:: $LATER
+- [ ] send the contract 📅 $SOON
+- Offsite planning #event
+  owner:: [[Other note]]
+NOTE
+cat > "$V/5. Notes/Queries.md" <<'NOTE'
+- Open meetings {{query #meeting status:: Open}}
+- Everything tagged event {{query #event}}
+- Open tasks mentioning the bank {{query todo bank}}
+- Nothing matches this {{query #meeting status:: Nope}}
+- a normal block after the queries
+NOTE
 echo "Created $PWD/$V"

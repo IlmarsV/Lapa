@@ -28,6 +28,9 @@ defaults write local.outliner vault "/path/to/vault"
 | Supertag | inline `#tag`; a note with `supertag: name` in its frontmatter defines it, and its top-level bullets are the fields. `extends: parent` inherits |
 | Tasks and markers | `- [ ]`, `- [x]`, and any single-character marker such as `[I]` or `[?]` |
 
+| Query block | `{{query #tag field:: value words}}` in a block; `todo` keeps open tasks. Results are drawn under the line and are not stored |
+| Dated block | a `due::`, `deadline::`, `scheduled::` or `date::` field holding `YYYY-MM-DD` puts the block on the agenda |
+
 Everything else is plain Obsidian markdown. Text you do not touch is never rewritten.
 
 ## Keys
@@ -40,8 +43,15 @@ Everything else is plain Obsidian markdown. Text you do not touch is never rewri
 | Cmd+. / Cmd+, | zoom into the block / zoom out |
 | Option+Cmd+Left / Right | collapse / expand |
 | Ctrl+Cmd+Up / Down | move the block |
-| Cmd+J / Cmd+T / Cmd+O / Cmd+N | journals / tasks / search / new note |
+| Cmd+J / Cmd+T / Cmd+D / Cmd+O / Cmd+N | journals / tasks / agenda / search / new note |
 | Cmd+[ / Cmd+] | back / forward |
+
+## Views
+
+- **Journal:** the daily notes in one scroll, with "On this day" from past years under the newest.
+- **Tasks:** open tasks and the idea, question and reminder markers across the vault.
+- **Agenda:** dated blocks in date order, with a calendar to open any day's journal.
+- **Tag page:** every block carrying a tag, as a table or as a board grouped by a field. Dragging a card to another column rewrites that field in the note.
 
 ## Trying changes safely
 

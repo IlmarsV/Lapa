@@ -42,6 +42,17 @@ struct LineHit {
     var mark: String? = nil     // the character inside a bullet's [ ] checkbox, if it has one
 }
 
+/// A block with a date in a field such as `due::`, for the agenda.
+struct DatedBlock {
+    let date: String
+    let field: String
+    let hit: LineHit
+}
+
+protocol Reloadable: AnyObject {
+    func reload()
+}
+
 struct TagDef {
     let name: String
     let extends: String?
@@ -68,6 +79,8 @@ final class Vault {
     var backlinks: [String: [Note]] = [:]
     var blockRefs: [String: [Note]] = [:]       // "page#^id" (lowercased page) -> notes that reference it
     var lines: [LineHit] = []
+    var dated: [DatedBlock] = []
+    static let dateFields: Set<String> = ["due", "deadline", "scheduled", "date", "when", "start", "end"]
     var tagDefs: [String: TagDef] = [:]
     var tagInstances: [String: [TagInstance]] = [:]
 
@@ -101,6 +114,68 @@ final class Vault {
             }
         }
         return names.flatMap { tagInstances[$0] ?? [] }
+    }
+
+    /// A `{{query …}}` block: `#tag` picks a supertag's blocks, `key:: value` filters on a field,
+    /// `todo` keeps open tasks, and any other words must appear in the block.
+    func query(_ text: String) -> QueryResult {
+        var rest = text
+        var filters: [(String, String)] = []
+        let filter = rx("([A-Za-z][\\w\\-]*)::[ \\t]*(\"[^\"]*\"|\\S+)")
+        for m in filter.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length)).reversed() {
+            let ns = text as NSString
+            filters.append((ns.substring(with: m.range(at: 1)).lowercased(),
+                            ns.substring(with: m.range(at: 2)).trimmingCharacters(in: CharacterSet(charactersIn: "\"")).lowercased()))
+            rest = (rest as NSString).replacingCharacters(in: m.range, with: " ")
+        }
+        var tags: [String] = []
+        var words: [String] = []
+        var openOnly = false
+        for token in rest.lowercased().split(separator: " ").map(String.init) {
+            if token.hasPrefix("#"), token.count > 1 { tags.append(String(token.dropFirst())) }
+            else if token == "todo" || token == "task" || token == "tasks" { openOnly = true }
+            else { words.append(token) }
+        }
+        var found: [(Note, String, String)] = []     // note, text, raw
+        if let first = tags.first {
+            for item in instances(of: first) {
+                let low = item.raw.lowercased()
+                guard tags.dropFirst().allSatisfy({ low.contains("#" + $0) }), words.allSatisfy({ low.contains($0) }),
+                      filters.allSatisfy({ item.props[$0.0]?.lowercased().contains($0.1) == true }),
+                      !openOnly || low.contains("[ ]") else { continue }
+                found.append((item.note, item.text, item.raw))
+            }
+        } else if openOnly {
+            for hit in lines where hit.mark == " " && words.allSatisfy({ hit.lower.contains($0) }) { found.append((hit.note, hit.text, hit.raw)) }
+        } else if !words.isEmpty, filters.isEmpty {
+            for hit in lines where hit.isItem && !hit.lower.contains("{{query") && words.allSatisfy({ hit.lower.contains($0) }) {
+                found.append((hit.note, hit.text, hit.raw))
+            }
+        }
+        found.sort { $0.0.modified > $1.0.modified }
+        return QueryResult(rows: found.prefix(12).map { QueryRow(text: $0.1, note: $0.0.name, raw: $0.2) }, total: found.count)
+    }
+
+    /// What past years' daily notes said on this same day, as markdown for the journal.
+    func onThisDay(for name: String) -> String {
+        guard name.count == 10, RX.isoDate.firstMatch(in: name, range: NSRange(location: 0, length: 10)) != nil else { return "" }
+        let suffix = String(name.dropFirst(4))
+        let past = dailyNotes(limit: 100_000).filter { $0.name.hasSuffix(suffix) && $0.name < name }
+        guard !past.isEmpty else { return "" }
+        var out = "### On this day\n"
+        for note in past.prefix(6) {
+            out += "[[\(note.name)]]\n"
+            guard let text = try? String(contentsOf: note.url, encoding: .utf8) else { continue }
+            var shown = 0
+            for line in splitFront(text).body.components(separatedBy: "\n") {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                guard t.hasPrefix("- ") || t.hasPrefix("* "), t.count > 4 else { continue }
+                out += "\t- " + t.dropFirst(2) + "\n"
+                shown += 1
+                if shown == 5 { break }
+            }
+        }
+        return out
     }
 
     /// Every bullet carrying the given checkbox mark, from the most recently edited notes first.
@@ -263,10 +338,12 @@ final class Vault {
             var refs: [String: [Note]] = [:]
             var defs: [String: TagDef] = [:]
             var hits: [LineHit] = []
+            var dates: [DatedBlock] = []
             var tags: [String: [TagInstance]] = [:]
             for note in snapshot {
                 guard let text = try? String(contentsOf: note.url, encoding: .utf8) else { continue }
                 let ns = text as NSString
+                var lastItem: LineHit?
                 for line in splitFront(text).body.split(separator: "\n", omittingEmptySubsequences: true) {
                     let raw = line.trimmingCharacters(in: .whitespaces)
                     guard raw.count > 2, !raw.hasPrefix("```"), raw != "___", raw != "---" else { continue }
@@ -286,7 +363,22 @@ final class Vault {
                         display = (display as NSString).substring(to: m.range.location)
                     }
                     guard !display.isEmpty else { continue }
-                    hits.append(LineHit(note: note, raw: raw, text: display, lower: display.lowercased(), isItem: isItem, mark: mark))
+                    let hit = LineHit(note: note, raw: raw, text: display, lower: display.lowercased(), isItem: isItem, mark: mark)
+                    hits.append(hit)
+                    let rawNS = raw as NSString
+                    let whole = NSRange(location: 0, length: rawNS.length)
+                    if isItem {
+                        lastItem = hit
+                        let pin = rawNS.range(of: "📅")      // the Tasks plugin's due date
+                        if pin.location != NSNotFound,
+                           let d = RX.isoDate.firstMatch(in: raw, range: NSRange(location: pin.location, length: rawNS.length - pin.location)) {
+                            dates.append(DatedBlock(date: rawNS.substring(with: d.range), field: "due", hit: hit))
+                        }
+                    } else if let owner = lastItem, raw.contains("::"), let m = RX.rawProp.firstMatch(in: raw, range: whole),
+                              Vault.dateFields.contains(rawNS.substring(with: m.range(at: 1)).lowercased()),
+                              let d = RX.isoDate.firstMatch(in: raw, range: m.range(at: 2)) {
+                        dates.append(DatedBlock(date: rawNS.substring(with: d.range), field: rawNS.substring(with: m.range(at: 1)).lowercased(), hit: owner))
+                    }
                 }
                 var seen = Set<String>()
                 for m in RX.link.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
@@ -316,7 +408,7 @@ final class Vault {
                     var fence = false
                     for (i, line) in lines.enumerated() {
                         if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { fence.toggle(); continue }
-                        if fence || !line.contains("#") { continue }
+                        if fence || !line.contains("#") || line.contains("{{query") { continue }   // a query is not a tagged block
                         let l = line as NSString
                         let found = RX.tag.matches(in: line, range: NSRange(location: 0, length: l.length))
                         if found.isEmpty { continue }
@@ -355,6 +447,7 @@ final class Vault {
                 self.blockRefs = refs
                 self.tagDefs = defs
                 self.lines = hits
+                self.dated = dates
                 self.tagInstances = tags
                 done()
             }
@@ -407,6 +500,7 @@ final class PageView: NSView, NSTextViewDelegate {
     private var zoomSuffix = ""         // body text after it
     private let crumb = NSButton(title: "", target: nil, action: nil)
     private var isZoomed: Bool { !crumb.isHidden }
+    var showsOnThisDay = false          // the newest journal day also shows past years' entries
 
     init(note: Note, app: AppController, journal: Bool) {
         self.note = note
@@ -432,6 +526,10 @@ final class PageView: NSView, NSTextViewDelegate {
             view.resolve = { [weak app] page, id in app?.vault.blockText(page: page, id: id) }
         }
         text.tagFields = { [weak app] tag in app?.vault.fields(for: tag) }
+        for view in [text, refs] {
+            view.runQuery = { [weak app] q in app?.vault.query(q) ?? QueryResult(rows: [], total: 0) }
+            view.onOpenBlock = { [weak app] note, raw in app?.open(note, revealing: raw) }
+        }
         text.completions = { [weak app] kind, query in
             guard let app = app else { return [] }
             return kind == "block" ? app.blockCompletions(query) : app.vault.completions(kind: kind, query: query)
@@ -591,7 +689,13 @@ final class PageView: NSView, NSTextViewDelegate {
     }
 
     func loadReferences() {
-        guard !journal, let app = app else { return }
+        guard let app = app else { return }
+        if journal {
+            guard showsOnThisDay else { return }
+            refs.setText(app.vault.onThisDay(for: note.name))
+            refs.isHidden = refs.string.isEmpty
+            return
+        }
         refs.setText(app.vault.references(to: note))
     }
 
@@ -703,6 +807,11 @@ final class TagView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let table = NSTableView()
     private let tableScroll = NSScrollView()
     private var rows: [(values: [String: String], item: TagInstance)] = []
+    private let mode = NSSegmentedControl(labels: ["Table", "Board"], trackingMode: .selectOne, target: nil, action: nil)
+    private let fieldPicker = NSPopUpButton()
+    private let boardScroll = NSScrollView()
+    private let board = FlippedView()
+    private var fields: [String] = []
 
     init(tag: String, app: AppController) {
         self.tagName = tag
@@ -726,7 +835,16 @@ final class TagView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         tableScroll.hasVerticalScroller = true
         tableScroll.hasHorizontalScroller = true
         tableScroll.borderType = .lineBorder
-        [title, info, button, tableScroll].forEach(addSubview)
+        mode.selectedSegment = CommandLine.arguments.contains("--board") ? 1 : 0
+        mode.target = self
+        mode.action = #selector(modeChanged)
+        fieldPicker.target = self
+        fieldPicker.action = #selector(modeChanged)
+        boardScroll.documentView = board
+        boardScroll.hasHorizontalScroller = true
+        boardScroll.hasVerticalScroller = true
+        boardScroll.drawsBackground = false
+        [title, info, button, mode, fieldPicker, tableScroll, boardScroll].forEach(addSubview)
         reload()
     }
 
@@ -737,6 +855,7 @@ final class TagView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         let items = vault.instances(of: tagName)
         let def = vault.tagDefs[tagName]
         var fields = (vault.fields(for: tagName) ?? []).map { $0.0 }
+        defer { self.fields = fields; rebuildBoard() }
         if def == nil {     // an ordinary tag: show whatever properties its blocks happen to have
             var seen: [String] = []
             for item in items { for key in item.props.keys.sorted() where !seen.contains(key) { seen.append(key) } }
@@ -778,8 +897,93 @@ final class TagView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         button.frame = NSRect(x: max(0, w - button.frame.width), y: 2, width: button.frame.width, height: 28)
         let ih = info.sizeThatFits(NSSize(width: w, height: 200)).height
         info.frame = NSRect(x: 0, y: 40, width: w, height: ih)
-        let top = 40 + ih + 16
-        tableScroll.frame = NSRect(x: 0, y: top, width: w, height: max(60, bounds.height - top))
+        mode.sizeToFit()
+        mode.frame = NSRect(x: 0, y: 40 + ih + 12, width: mode.frame.width, height: 26)
+        fieldPicker.frame = NSRect(x: mode.frame.width + 12, y: 40 + ih + 12, width: 180, height: 26)
+        let top = 40 + ih + 50
+        let content = NSRect(x: 0, y: top, width: w, height: max(60, bounds.height - top))
+        tableScroll.frame = content
+        boardScroll.frame = content
+    }
+
+    // MARK: Board
+
+    @objc private func modeChanged() { rebuildBoard() }
+
+    /// One column per value of the chosen field; dragging a card to a column rewrites that field.
+    private func rebuildBoard() {
+        let showBoard = mode.selectedSegment == 1
+        tableScroll.isHidden = showBoard
+        boardScroll.isHidden = !showBoard
+        fieldPicker.isHidden = !showBoard || fields.isEmpty
+        let chosen = fieldPicker.titleOfSelectedItem
+        fieldPicker.removeAllItems()
+        fieldPicker.addItems(withTitles: fields)
+        let field = (chosen.flatMap { fields.contains($0) ? $0 : nil })
+            ?? fields.first { $0.lowercased() == "status" } ?? fields.first ?? ""
+        if !field.isEmpty { fieldPicker.selectItem(withTitle: field) }
+        board.subviews.forEach { $0.removeFromSuperview() }
+        guard showBoard else { return }
+        guard !field.isEmpty else {
+            let label = NSTextField(labelWithString: "A board needs a field to group by. Add one to this tag's definition.")
+            label.font = Theme.small
+            label.textColor = Theme.muted
+            label.frame = NSRect(x: 0, y: 8, width: 600, height: 20)
+            board.addSubview(label)
+            board.frame = NSRect(x: 0, y: 0, width: 620, height: 40)
+            return
+        }
+        let key = field.lowercased()
+        var order: [String] = []
+        if let preset = app?.vault.fields(for: tagName)?.first(where: { $0.0.lowercased() == key })?.1, !preset.isEmpty { order.append(preset) }
+        for row in rows {
+            let v = row.values[key] ?? ""
+            if !v.isEmpty && !order.contains(v) { order.append(v) }
+        }
+        order.append("")       // blocks with no value
+        var x: CGFloat = 0
+        var tallest: CGFloat = 0
+        for value in order {
+            let cards = rows.enumerated().filter { ($0.element.values[key] ?? "") == value }
+            if value.isEmpty && cards.isEmpty { continue }
+            let column = BoardColumn(title: value.isEmpty ? "No \(field)" : value, count: cards.count)
+            column.onDrop = { [weak self] index in self?.move(index, to: value, field: field) }
+            var y: CGFloat = 40
+            for (index, row) in cards {
+                let card = BoardCard(index: index, text: row.item.text, note: row.item.note.name)
+                card.onOpen = { [weak self] in self?.app?.open(row.item.note.name, revealing: row.item.raw) }
+                card.menu = moveMenu(for: index, values: order, field: field)
+                card.frame = NSRect(x: 8, y: y, width: 224, height: 64)
+                column.addSubview(card)
+                y += 72
+            }
+            column.frame = NSRect(x: x, y: 0, width: 240, height: max(y + 8, 140))
+            board.addSubview(column)
+            tallest = max(tallest, column.frame.height)
+            x += 252
+        }
+        board.subviews.forEach { $0.frame.size.height = tallest }
+        board.frame = NSRect(x: 0, y: 0, width: max(x, 10), height: tallest)
+    }
+
+    private func moveMenu(for index: Int, values: [String], field: String) -> NSMenu {
+        let menu = NSMenu(title: "Move")
+        for value in values {
+            let item = menu.addItem(withTitle: "Move to " + (value.isEmpty ? "No \(field)" : value), action: #selector(menuMove(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = [String(index), value, field]
+        }
+        return menu
+    }
+
+    @objc private func menuMove(_ sender: NSMenuItem) {
+        guard let parts = sender.representedObject as? [String], parts.count == 3, let index = Int(parts[0]) else { return }
+        move(index, to: parts[1], field: parts[2])
+    }
+
+    private func move(_ index: Int, to value: String, field: String) {
+        guard rows.indices.contains(index), (rows[index].values[field.lowercased()] ?? "") != value else { return }
+        app?.setField(rows[index].item, key: field, value: value)
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
@@ -817,6 +1021,97 @@ final class TagView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     @objc private func definition() {
         if let def = app?.vault.tagDefs[tagName] { app?.open(def.note.name) } else { app?.createDefinition(for: tagName) }
     }
+}
+
+// MARK: - Board pieces
+
+final class BoardColumn: NSView {
+    override var isFlipped: Bool { true }
+    var onDrop: ((Int) -> Void)?
+    private var highlighted = false { didSet { needsDisplay = true } }
+
+    init(title: String, count: Int) {
+        super.init(frame: .zero)
+        let label = NSTextField(labelWithString: "\(title)  \(count)")
+        label.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        label.textColor = Theme.muted
+        label.lineBreakMode = .byTruncatingTail
+        label.frame = NSRect(x: 12, y: 10, width: 216, height: 18)
+        addSubview(label)
+        registerForDraggedTypes([.string])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        (highlighted ? Theme.link.withAlphaComponent(0.14) : NSColor.labelColor.withAlphaComponent(0.05)).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { highlighted = true; return .move }
+    override func draggingExited(_ sender: NSDraggingInfo?) { highlighted = false }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        highlighted = false
+        guard let text = sender.draggingPasteboard.string(forType: .string), text.hasPrefix("outliner-card:"),
+              let index = Int(text.dropFirst(14)) else { return false }
+        onDrop?(index)
+        return true
+    }
+}
+
+final class BoardCard: NSView, NSDraggingSource {
+    override var isFlipped: Bool { true }
+    let index: Int
+    var onOpen: (() -> Void)?
+    private var down: NSPoint?
+
+    init(index: Int, text: String, note: String) {
+        self.index = index
+        super.init(frame: .zero)
+        let body = NSTextField(wrappingLabelWithString: text)
+        body.font = Theme.small
+        body.maximumNumberOfLines = 2
+        body.lineBreakMode = .byTruncatingTail
+        body.frame = NSRect(x: 10, y: 6, width: 204, height: 36)
+        let source = NSTextField(labelWithString: note)
+        source.font = Theme.named(bold: false, size: 11)
+        source.textColor = Theme.link
+        source.lineBreakMode = .byTruncatingTail
+        source.frame = NSRect(x: 10, y: 44, width: 204, height: 15)
+        addSubview(body)
+        addSubview(source)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.textBackgroundColor.setFill()
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+        path.fill()
+        Theme.guide.setStroke()
+        path.stroke()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { frame.contains(point) ? self : nil }
+    override func mouseDown(with event: NSEvent) {
+        down = event.locationInWindow
+        if event.clickCount == 2 { onOpen?() }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = down, hypot(event.locationInWindow.x - start.x, event.locationInWindow.y - start.y) > 4 else { return }
+        down = nil
+        let item = NSDraggingItem(pasteboardWriter: "outliner-card:\(index)" as NSString)
+        if let rep = bitmapImageRepForCachingDisplay(in: bounds) {
+            cacheDisplay(in: bounds, to: rep)
+            let image = NSImage(size: bounds.size)
+            image.addRepresentation(rep)
+            item.setDraggingFrame(bounds, contents: image)
+        }
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .move }
 }
 
 // MARK: - Task view
@@ -907,6 +1202,129 @@ final class TaskView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
 }
 
+extension TaskView: Reloadable {}
+
+// MARK: - Agenda
+
+/// Blocks with a date in a field such as `due::`, in date order, and a calendar to jump to any journal day.
+final class AgendaView: NSView, NSTableViewDataSource, NSTableViewDelegate, Reloadable {
+    override var isFlipped: Bool { true }
+    weak var app: AppController?
+    private let title = NSTextField(labelWithString: "Agenda")
+    private let info = NSTextField(labelWithString: "")
+    private let hint = NSTextField(labelWithString: "Click a day to open it")
+    private let picker = NSSegmentedControl(labels: ["Upcoming", "Overdue", "All"], trackingMode: .selectOne, target: nil, action: nil)
+    private let calendar = NSDatePicker()
+    private let table = NSTableView()
+    private let tableScroll = NSScrollView()
+    private var rows: [DatedBlock] = []
+
+    init(app: AppController) {
+        self.app = app
+        super.init(frame: .zero)
+        title.font = Theme.named(bold: true, size: 22)
+        for label in [info, hint] {
+            label.font = Theme.small
+            label.textColor = Theme.muted
+        }
+        picker.selectedSegment = 0
+        picker.target = self
+        picker.action = #selector(changed)
+        calendar.datePickerStyle = .clockAndCalendar
+        calendar.datePickerElements = .yearMonthDay
+        calendar.isBordered = false
+        calendar.drawsBackground = false
+        calendar.dateValue = Date()
+        calendar.target = self
+        calendar.action = #selector(dayPicked)
+        calendar.sizeToFit()
+        for (id, name, width) in [("when", "When", CGFloat(230)), ("what", "What", CGFloat(360)), ("field", "Field", CGFloat(90)), ("note", "Note", CGFloat(200))] {
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
+            column.title = name
+            column.width = width
+            table.addTableColumn(column)
+        }
+        table.dataSource = self
+        table.delegate = self
+        table.rowHeight = 26
+        table.usesAlternatingRowBackgroundColors = true
+        table.target = self
+        table.doubleAction = #selector(openRow)
+        tableScroll.documentView = table
+        tableScroll.hasVerticalScroller = true
+        tableScroll.hasHorizontalScroller = true
+        tableScroll.borderType = .lineBorder
+        [title, picker, info, calendar, hint, tableScroll].forEach(addSubview)
+        reload()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func changed() { reload() }
+
+    @objc private func dayPicked() {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        app?.openDay(f.string(from: calendar.dateValue))
+    }
+
+    func reload() {
+        guard let vault = app?.vault else { return }
+        let today = isoDay(offset: 0)
+        switch picker.selectedSegment {
+        case 1: rows = vault.dated.filter { $0.date < today && $0.hit.mark != "x" }.sorted { $0.date > $1.date }
+        case 2: rows = vault.dated.sorted { $0.date < $1.date }
+        default: rows = vault.dated.filter { $0.date >= today && $0.hit.mark != "x" }.sorted { $0.date < $1.date }
+        }
+        info.stringValue = "\(rows.count) dated block\(rows.count == 1 ? "" : "s"). Double-click to open."
+        table.reloadData()
+    }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        let w = bounds.width
+        let cal = calendar.frame.size
+        title.frame = NSRect(x: 0, y: 0, width: 200, height: 32)
+        picker.sizeToFit()
+        picker.frame = NSRect(x: 0, y: 44, width: picker.frame.width, height: 26)
+        info.frame = NSRect(x: 0, y: 80, width: max(0, w - cal.width - 24), height: 18)
+        calendar.frame = NSRect(x: max(0, w - cal.width), y: 0, width: cal.width, height: cal.height)
+        hint.alignment = .right
+        hint.frame = NSRect(x: max(0, w - 240), y: cal.height + 2, width: 240, height: 18)
+        let top = max(110, cal.height + 28)
+        tableScroll.frame = NSRect(x: 0, y: top, width: w, height: max(60, bounds.height - top))
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let id = NSUserInterfaceItemIdentifier("cell")
+        let field = tableView.makeView(withIdentifier: id, owner: nil) as? NSTextField ?? {
+            let f = NSTextField(labelWithString: "")
+            f.identifier = id
+            f.font = Theme.small
+            f.lineBreakMode = .byTruncatingTail
+            return f
+        }()
+        guard rows.indices.contains(row) else { return field }
+        let r = rows[row]
+        switch tableColumn?.identifier.rawValue {
+        case "when": field.stringValue = friendlyDay(r.date)
+        case "field": field.stringValue = r.field
+        case "note": field.stringValue = r.hit.note.name
+        default: field.stringValue = r.hit.text
+        }
+        let id2 = tableColumn?.identifier.rawValue
+        field.textColor = id2 == "note" ? Theme.link : id2 == "field" ? Theme.muted : Theme.text
+        return field
+    }
+
+    @objc private func openRow() {
+        guard rows.indices.contains(table.clickedRow) else { return }
+        app?.open(rows[table.clickedRow].hit.note.name, revealing: rows[table.clickedRow].hit.raw)
+    }
+}
+
 // MARK: - App
 
 final class SidebarView: NSView {
@@ -936,7 +1354,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
     private var started = false
     private var reindexTimer: Timer?
     private var tagView: TagView?
-    private var taskView: TaskView?
+    private var specialView: NSView?
+    private let agendaNode = Node(name: "Agenda", path: "agenda:")
     private let tasksNode = Node(name: "Tasks", path: "tasks:")
     private var journalLimit = 10
     private let olderButton = NSButton(title: "Load older days", target: nil, action: nil)
@@ -956,6 +1375,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         started = true
         DispatchQueue.main.async { self.relayout() }
         if CommandLine.arguments.contains("--edit-test") { editTest() }
+        if let value = argument("--move-test") {       // what dragging the first #meeting card to a column does
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                if let item = self.vault.instances(of: "meeting").first { self.setField(item, key: "status", value: value) }
+            }
+        }
         if let name = argument("--newnote-test") {      // creates one blank and one templated note in the scratch vault
             print("templates:", vault.templates.map { $0.name })
             print("blank:", createNote(name: name + " blank", template: nil), "templated:", createNote(name: name, template: vault.templates.first))
@@ -1112,6 +1536,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         menu("File", [("New Note…", #selector(newNoteCommand), "n", .command)])
         menu("Go", [("Journals", #selector(openJournal), "j", .command),
                     ("Tasks", #selector(openTasks), "t", .command),
+                    ("Agenda", #selector(openAgenda), "d", .command),
                     ("Search Notes", #selector(focusSearch), "o", .command),
                     ("Back", #selector(goBack), "[", .command),
                     ("Forward", #selector(goForward), "]", .command)])
@@ -1122,7 +1547,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
 
     func relayout() {
         let w = scroll.contentSize.width
-        if let tv: NSView = tagView ?? taskView {
+        if let tv: NSView = tagView ?? specialView {
             let size = scroll.contentSize
             doc.frame = NSRect(origin: .zero, size: size)
             tv.frame = NSRect(x: 32, y: 36, width: max(200, size.width - 64), height: max(200, size.height - 60))
@@ -1148,21 +1573,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
     }
 
     @objc func openTasks() { open("tasks:") }
+    @objc func openAgenda() { open("agenda:") }
 
-    private func showTasks(record: Bool) {
-        if record && current != "tasks:" { history.append(current); future = [] }
-        current = "tasks:"
+    /// Full-pane views that are not notes: tasks, agenda.
+    private func showSpecial(_ key: String, title: String, record: Bool, make: () -> NSView) {
+        if record && current != key { history.append(current); future = [] }
+        current = key
         pages.forEach { $0.save(); $0.removeFromSuperview() }
         pages = []
         tagView?.removeFromSuperview()
         tagView = nil
-        taskView?.removeFromSuperview()
+        specialView?.removeFromSuperview()
         olderButton.isHidden = true
         todayButton.isHidden = true
-        let view = TaskView(app: self)
-        taskView = view
+        let view = make()
+        specialView = view
         doc.addSubview(view)
-        window.title = "Tasks"
+        window.title = title
         window.subtitle = ""
         relayout()
         doc.scroll(.zero)
@@ -1174,8 +1601,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         current = key
         pages.forEach { $0.save(); $0.removeFromSuperview() }
         pages = []
-        taskView?.removeFromSuperview()
-        taskView = nil
+        specialView?.removeFromSuperview()
+        specialView = nil
         tagView?.removeFromSuperview()
         olderButton.isHidden = true
         todayButton.isHidden = true
@@ -1215,12 +1642,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
     private func show(_ notes: [Note], journal: Bool) {
         tagView?.removeFromSuperview()
         tagView = nil
-        taskView?.removeFromSuperview()
-        taskView = nil
+        specialView?.removeFromSuperview()
+        specialView = nil
         olderButton.isHidden = !journal || vault.dailyNotes(limit: journalLimit + 1).count <= journalLimit
         todayButton.isHidden = !journal || vault.dailyTemplate == nil || vault.byName[AppController.today()] != nil
         pages.forEach { $0.save(); $0.removeFromSuperview() }
         pages = notes.map { PageView(note: $0, app: self, journal: journal) }
+        if journal { pages.first?.showsOnThisDay = true }
         pages.forEach { doc.addSubview($0); $0.loadReferences() }
         relayout()
         doc.scroll(.zero)
@@ -1237,7 +1665,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
             return
         }
         if target.hasPrefix("refs:") { showReferences(String(target.dropFirst(5))); return }
-        if target == "tasks:" { showTasks(record: record); return }
+        if target == "tasks:" { showSpecial(target, title: "Tasks", record: record) { TaskView(app: self) }; return }
+        if target == "agenda:" { showSpecial(target, title: "Agenda", record: record) { AgendaView(app: self) }; return }
         if target.hasPrefix("tag:") { showTag(String(target.dropFirst(4)).lowercased(), record: record); return }
         if target.isEmpty { showJournal(record: record); return }
         let blockId = target.range(of: "#^").map { String(target[$0.upperBound...]) }
@@ -1282,18 +1711,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         doc.scroll(position)
     }
 
-    /// Creates today's daily note as an exact copy of the vault's daily template.
-    @objc private func startToday() {
-        guard let template = vault.dailyTemplate, let folder = vault.dailyFolder else { return }
-        let url = folder.appendingPathComponent(AppController.today() + ".md")
+    /// Creates a daily note as an exact copy of the vault's daily template. Never overwrites one.
+    private func createDaily(_ day: String) -> Bool {
+        guard let template = vault.dailyTemplate, let folder = vault.dailyFolder else { return false }
+        let url = folder.appendingPathComponent(day + ".md")
         do {
             if !FileManager.default.fileExists(atPath: url.path) { try FileManager.default.copyItem(at: template, to: url) }
         } catch {
             NSAlert(error: error).runModal()
-            return
+            return false
         }
         rescan()
-        showJournal(record: false)
+        return true
+    }
+
+    @objc private func startToday() {
+        if createDaily(AppController.today()) { showJournal(record: false) }
+    }
+
+    /// Opens the journal for a day picked in the calendar, offering to create it from the template.
+    func openDay(_ day: String) {
+        if vault.byName[day.lowercased()] != nil { open(day); return }
+        guard vault.dailyTemplate != nil else { NSSound.beep(); return }
+        let alert = NSAlert()
+        alert.messageText = "No daily note for \(friendlyDay(day))"
+        alert.informativeText = "Create it from your daily template?"
+        alert.addButton(withTitle: "Create")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn, createDaily(day) { open(day) }
     }
 
     private var notesFolder: (name: String, url: URL) {
@@ -1384,7 +1829,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         vault.buildBacklinks { [weak self] in
             self?.pages.forEach { $0.loadReferences(); $0.text.refreshRefs() }
             self?.tagView?.reload()
-            self?.taskView?.reload()
+            (self?.specialView as? Reloadable)?.reload()
             self?.relayout()
         }
     }
@@ -1418,6 +1863,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         return id.map { "[[\(hit.note.name)#^\($0)]]" }
     }
 
+    /// Writes a field on a block (used by the board when a card changes column).
+    func setField(_ item: TagInstance, key: String, value: String) {
+        pages.forEach { $0.save() }
+        guard let text = try? String(contentsOf: item.note.url, encoding: .utf8),
+              let changed = setBlockField(in: text, raw: item.raw, key: key, value: value), changed != text else { NSSound.beep(); return }
+        do { try Data(changed.utf8).write(to: item.note.url, options: .atomic) } catch { NSAlert(error: error).runModal(); return }
+        reindex()
+    }
+
     private func showReferences(_ key: String) {
         let parts = key.components(separatedBy: "#^")
         guard parts.count == 2, let sources = vault.blockRefs[Vault.blockKey(parts[0], parts[1])], !sources.isEmpty else { return }
@@ -1437,7 +1891,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
 
     // MARK: Sidebar
 
-    private var top: [Node] { results ?? ([journalNode, tasksNode] + roots) }
+    private var top: [Node] { results ?? ([journalNode, tasksNode, agendaNode] + roots) }
 
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
         (item as? Node)?.children.count ?? top.count
@@ -1449,7 +1903,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
 
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
         guard let n = item as? Node else { return false }
-        return n.note == nil && !n.isJournal && n !== tasksNode
+        return n.note == nil && !n.isJournal && n !== tasksNode && n !== agendaNode
     }
 
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
@@ -1491,6 +1945,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
             openJournal()
         } else if n === tasksNode {
             openTasks()
+        } else if n === agendaNode {
+            openAgenda()
         } else if let note = n.note, let raw = n.reveal {
             open(note.name, revealing: raw)
         } else if let note = n.note {

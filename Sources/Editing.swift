@@ -31,6 +31,9 @@ enum RX {
     static let quoteMark = rx("^[ \\t]*(>[ \\t]?)")
     static let callout = rx("^[ \\t]*>[ \\t]*\\[!([A-Za-z]+)\\][+-]?[ \\t]*(.*)$")
     static let slashAtEnd = rx("(?:^|[ \\t])/([A-Za-z0-9]*)$")
+    static let isoDate = rx("\\d{4}-\\d{2}-\\d{2}")
+    static let rawProp = rx("^([A-Za-z][\\w \\-]*?)::[ \\t]*(.*)$")
+    static let query = rx("\\{\\{query[ \\t]+([^}\\n]*)\\}\\}")
     static let fmKey = rx("^([^\\s#\\-][^:]*?):(?:[ \\t]+(.*))?$")
     static let fmItem = rx("^[ \\t]*-[ \\t]+(.*)$")
 }
@@ -434,6 +437,47 @@ func ensureBlockId(in text: String, raw: String) -> (text: String, id: String)? 
     return (lines.joined(separator: "\n"), id)
 }
 
+/// Sets `key:: value` on the block whose first line reads `raw`: replaces the value if the
+/// block already has that field, otherwise adds the line after the block's other fields.
+func setBlockField(in text: String, raw: String, key: String, value: String) -> String? {
+    var lines = text.components(separatedBy: "\n")
+    guard let i = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == raw }) else { return nil }
+    let info = lineInfo(lines[i] as NSString, 0)
+    guard info.isItem else { return nil }
+    var last = i
+    var j = i + 1
+    while j < lines.count {
+        let ns = lines[j] as NSString
+        let li = lineInfo(ns, 0)
+        if li.isBlank || li.isItem || li.width == 0 { break }
+        if let m = RX.propLine.firstMatch(in: lines[j], range: NSRange(location: 0, length: ns.length)),
+           ns.substring(with: m.range(at: 1)).lowercased() == key.lowercased() {
+            let head = ns.substring(to: m.range(at: 2).location)
+            lines[j] = (head.hasSuffix(" ") ? head : head + " ") + value
+            return lines.joined(separator: "\n")
+        }
+        last = j
+        j += 1
+    }
+    let pad = info.lead + String(repeating: " ", count: (info.marker as NSString).length)
+    lines.insert(pad + key + ":: " + value, at: last + 1)
+    return lines.joined(separator: "\n")
+}
+
+/// "Mon 30 Nov 2026 · in 2 days" for an ISO day.
+func friendlyDay(_ iso: String) -> String {
+    let parse = DateFormatter()
+    parse.locale = Locale(identifier: "en_US_POSIX")
+    parse.dateFormat = "yyyy-MM-dd"
+    guard let date = parse.date(from: iso), let today = parse.date(from: isoDay(offset: 0)) else { return iso }
+    let show = DateFormatter()
+    show.locale = Locale(identifier: "en_GB")
+    show.dateFormat = "EEE d MMM yyyy"
+    let days = Calendar.current.dateComponents([.day], from: today, to: date).day ?? 0
+    let relative = days == 0 ? "today" : days == 1 ? "tomorrow" : days == -1 ? "yesterday" : days > 0 ? "in \(days) days" : "\(-days) days ago"
+    return show.string(from: date) + " · " + relative
+}
+
 func isoDay(offset: Int) -> String {
     let f = DateFormatter()
     f.locale = Locale(identifier: "en_US_POSIX")
@@ -505,6 +549,12 @@ func runSelfTest() -> Bool {
               "---\nDate:\nCategory:\n  - \"[[Meeting]]\"\nMood:\n---\n")
     }
     check("link target", linkTarget("folder/Note#^abc"), "Note")
+    let card = "- a\n\t- call #meeting\n\t  status:: Open\n\t  due:: x\n- c"
+    check("field value replaced in place", setBlockField(in: card, raw: "- call #meeting", key: "Status", value: "Done") ?? "",
+          "- a\n\t- call #meeting\n\t  status:: Done\n\t  due:: x\n- c")
+    check("missing field added after the others", setBlockField(in: card, raw: "- call #meeting", key: "owner", value: "[[Ann]]") ?? "",
+          "- a\n\t- call #meeting\n\t  status:: Open\n\t  due:: x\n\t  owner:: [[Ann]]\n- c")
+    check("field added to a block with none", setBlockField(in: "- a\n- c", raw: "- a", key: "status", value: "Open") ?? "", "- a\n  status:: Open\n- c")
     let withId = ensureBlockId(in: "- a\n\t- target line\n- c\n", raw: "- target line")
     check("block id is appended to its line only", withId.map { $0.text.replacingOccurrences(of: $0.id, with: "ID") } ?? "", "- a\n\t- target line ^ID\n- c\n")
     check("existing block id is reused", ensureBlockId(in: "- x ^abc123\n", raw: "- x ^abc123").map { $0.id + "|" + $0.text } ?? "", "abc123|- x ^abc123\n")

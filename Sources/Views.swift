@@ -49,6 +49,7 @@ extension NSAttributedString.Key {
     static let olRule = NSAttributedString.Key("olRule")
     static let olCallout = NSAttributedString.Key("olCallout")
     static let olCalloutTitle = NSAttributedString.Key("olCalloutTitle")
+    static let olQuery = NSAttributedString.Key("olQuery")        // a `{{query …}}` block's live results
 }
 
 final class FlippedView: NSView {
@@ -313,6 +314,8 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
     var refCount: ((String, String) -> Int)?        // (page, block id) -> number of references
     var tagFields: ((String) -> [(String, String)]?)?   // supertag -> its fields, nil when the tag has no definition
     var completions: ((String, String) -> [Completion])?   // ("link" or "tag", typed text) -> suggestions
+    var runQuery: ((String) -> QueryResult)?               // the text inside {{query …}} -> its results
+    var onOpenBlock: ((String, String) -> Void)?           // (note name, line) to jump to
     var baseLevel = 0                               // indent levels hidden while zoomed into a block
     var onZoomIn: ((Int) -> Void)?
     var onZoomOut: (() -> Void)?
@@ -372,6 +375,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
         if editedMask.contains(.editedCharacters) {
             restyle(textStorage, editedRange, zoom: baseLevel)
             applyRefs(editedRange)
+            applyQueries(editedRange)
         }
     }
 
@@ -530,6 +534,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
         ("today", "Link to today", false), ("tomorrow", "Link to tomorrow", false), ("yesterday", "Link to yesterday", false),
         ("time", "Current time", false),
         ("link", "Link to a note", false), ("ref", "Reference a block", false), ("tag", "Tag or supertag", false),
+        ("query", "Live list of matching blocks", false),
         ("h1", "Large heading", false), ("h2", "Medium heading", false), ("h3", "Small heading", false),
         ("callout", "Callout box", true), ("quote", "Quote", true), ("code", "Code block", true), ("divider", "Horizontal rule", true),
     ]
@@ -582,6 +587,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
         case "link": typed("[[")
         case "ref": typed("((")
         case "tag": typed("#")
+        case "query": insert("{{query }}", at: slashAt, caret: slashAt + 8)
         case "h1", "h2", "h3":
             let prefix = String(repeating: "#", count: Int(key.dropFirst()) ?? 2) + " "
             insert(prefix, at: li.isItem ? li.textStart : lineStart, caret: slashAt + (prefix as NSString).length)
@@ -731,7 +737,58 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
         guard let ts = textStorage, ts.length > 0 else { return }
         ts.beginEditing()
         applyRefs(NSRange(location: 0, length: ts.length))
+        applyQueries(NSRange(location: 0, length: ts.length))
         ts.endEditing()
+        onFoldChange?()     // query results can change the page's height
+    }
+
+    // MARK: Query blocks
+
+    /// Runs each `{{query …}}` on the given lines and reserves room under the line for its results.
+    func applyQueries(_ range: NSRange) {
+        guard let ts = textStorage, ts.length > 0, let run = runQuery else { return }
+        let s = ts.string as NSString
+        guard s.range(of: "{{query").location != NSNotFound else { return }
+        let loc = min(range.location, s.length)
+        let full = s.lineRange(for: NSRange(location: loc, length: min(range.length, s.length - loc)))
+        guard full.length > 0 else { return }
+        ts.removeAttribute(.olQuery, range: full)
+        for m in RX.query.matches(in: ts.string, range: full) {
+            let result = run(s.substring(with: m.range(at: 1)))
+            let line = s.lineRange(for: m.range)
+            let old = (ts.attribute(.paragraphStyle, at: line.location, effectiveRange: nil) as? NSParagraphStyle) ?? NSParagraphStyle.default
+            let ps = old.mutableCopy() as! NSMutableParagraphStyle
+            ps.paragraphSpacing = 5 + result.height
+            ts.addAttribute(.paragraphStyle, value: ps, range: line)
+            ts.addAttributes([.olQuery: result, .foregroundColor: Theme.muted, .font: Theme.small], range: m.range)
+        }
+    }
+
+    /// Where each result row of every visible query is drawn, for both drawing and clicking.
+    private func queryGeometry(in chars: NSRange) -> [(rect: NSRect, row: QueryRow?, label: String)] {
+        guard let lm = layoutManager, let ts = textStorage, ts.length > 0 else { return [] }
+        let s = ts.string as NSString
+        let origin = textContainerOrigin
+        var out: [(NSRect, QueryRow?, String)] = []
+        ts.enumerateAttribute(.olQuery, in: chars) { value, range, _ in
+            guard let result = value as? QueryResult, ts.attribute(.olFolded, at: range.location, effectiveRange: nil) == nil else { return }
+            let info = lineInfo(s, range.location)
+            let lastChar = max(info.content.location, NSMaxRange(info.content) - 1)
+            let frag = lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: min(lastChar, ts.length - 1)), effectiveRange: nil)
+            let ps = ts.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+            let x = origin.x + (ps?.headIndent ?? 0) + 4
+            var y = origin.y + frag.maxY - result.height + 2
+            let width = self.bounds.width - x - origin.x
+            if result.rows.isEmpty { out.append((NSRect(x: x, y: y, width: width, height: 22), nil, "No matches")); return }
+            for row in result.rows {
+                out.append((NSRect(x: x, y: y, width: width, height: 22), row, ""))
+                y += 22
+            }
+            if result.total > result.rows.count {
+                out.append((NSRect(x: x, y: y, width: width, height: 22), nil, "… and \(result.total - result.rows.count) more"))
+            }
+        }
+        return out
     }
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
@@ -1011,6 +1068,12 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
 
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
+        if let ts = textStorage, ts.length > 0,
+           let hit = queryGeometry(in: NSRange(location: 0, length: ts.length)).first(where: { $0.row != nil && $0.rect.contains(p) }),
+           let row = hit.row {
+            onOpenBlock?(row.note, row.raw)
+            return
+        }
         if !event.modifierFlags.contains(.option), let i = charIndex(at: p), let ts = textStorage {
             if let target = ts.attribute(.olLink, at: i, effectiveRange: nil) as? String {
                 onLink?(target)
@@ -1103,6 +1166,23 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
                           operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             }
             label.draw(at: NSPoint(x: patch.minX + 27, y: patch.midY - size.height / 2), withAttributes: attrs)
+        }
+        for item in queryGeometry(in: lines) {
+            let textAttrs: [NSAttributedString.Key: Any] = [.font: Theme.small, .foregroundColor: item.row == nil ? Theme.muted : Theme.text]
+            guard let row = item.row else {
+                (item.label as NSString).draw(at: NSPoint(x: item.rect.minX + 16, y: item.rect.minY + 2), withAttributes: textAttrs)
+                continue
+            }
+            Theme.muted.setFill()
+            NSBezierPath(ovalIn: NSRect(x: item.rect.minX + 3, y: item.rect.midY - 2, width: 4, height: 4)).fill()
+            let noteAttrs: [NSAttributedString.Key: Any] = [.font: Theme.named(bold: false, size: 11), .foregroundColor: Theme.link]
+            let noteWidth = min(220, (row.note as NSString).size(withAttributes: noteAttrs).width)
+            let room = max(60, item.rect.width - noteWidth - 40)
+            var shown = row.text
+            while shown.count > 8, (shown as NSString).size(withAttributes: textAttrs).width > room { shown = String(shown.dropLast(4)) + "…" }
+            (shown as NSString).draw(at: NSPoint(x: item.rect.minX + 16, y: item.rect.minY + 2), withAttributes: textAttrs)
+            let textWidth = (shown as NSString).size(withAttributes: textAttrs).width
+            (row.note as NSString).draw(at: NSPoint(x: item.rect.minX + 16 + textWidth + 12, y: item.rect.minY + 4), withAttributes: noteAttrs)
         }
         ts.enumerateAttribute(.olRefText, in: lines) { value, range, _ in
             guard let text = value as? String, !collapsedAway(range.location) else { return }
@@ -1263,6 +1343,29 @@ final class PropsView: NSView {
 }
 
 // MARK: - Autocomplete popup
+
+/// One result of a `{{query …}}` block.
+final class QueryRow: NSObject {
+    let text: String
+    let note: String
+    let raw: String
+    init(text: String, note: String, raw: String) {
+        self.text = text
+        self.note = note
+        self.raw = raw
+    }
+}
+
+final class QueryResult: NSObject {
+    let rows: [QueryRow]
+    let total: Int
+    init(rows: [QueryRow], total: Int) {
+        self.rows = rows
+        self.total = total
+    }
+    /// Space the results need under the query line.
+    var height: CGFloat { CGFloat(max(rows.count, 1) + (total > rows.count ? 1 : 0)) * 22 + 10 }
+}
 
 struct Completion {
     let title: String
