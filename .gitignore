@@ -1,0 +1,5 @@
+Outliner.app/
+Outliner.build.app/
+.DS_Store
+test-vault/
+*.png

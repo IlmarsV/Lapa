@@ -1,0 +1,24 @@
+# Outliner
+
+Native macOS outliner (Swift, AppKit, TextKit 1) that edits an Obsidian vault in place. Read `README.md` first for the feature list, file format and test flags.
+
+## Rules
+
+- The markdown file is the only source of truth. The editor's text is the file's body; frontmatter is kept byte for byte beside it. Never add a database or a hidden sidecar for note content.
+- An edit may only change the lines it is about. A note that is opened and not edited must stay byte-identical.
+- Never run or test against a real vault. Use `./scripts/make-test-vault.sh` and `--vault test-vault`.
+- Put text rules in `Editing.swift` as pure functions and add a check to `runSelfTest()` for each one.
+- After any change: `./build.sh`, then `--selftest`, then a `--snapshot` of the affected view, and for anything that writes, a scripted typing hook plus a `diff` of the note.
+
+## Build quirks on this toolchain
+
+- `build.sh` calls `swiftc` directly and picks the newest SDK the installed compiler can use. SwiftPM and Xcode are not required and may not work.
+- It builds into `Outliner.build.app` and swaps on success, so a failed build leaves the working app alone.
+
+## TextKit lessons already paid for
+
+- Hidden characters use the `.null` glyph property in `shouldGenerateGlyphs`. Null glyphs at the very start of a paragraph are attached to the previous line fragment, which makes the paragraph lay out as a continuation line. So: never hide leading indentation with null glyphs (zoom uses tab stops instead), and measure a line from its first shown character.
+- A collapsed block hides its nested lines by nulling their glyphs but keeping their line breaks, then giving those lines zero height in `shouldSetLineFragmentRect`. A line counts as hidden when its line break carries `.olFolded`.
+- Attribute-only changes need an explicit `invalidateGlyphs` + `invalidateLayout` (see `refreshGlyphs`).
+- Reload a table before resizing its window, or it lays out against stale rows.
+- Dialogs block the scripted tests. Keep the logic behind a dialog in a function a test hook can call.
