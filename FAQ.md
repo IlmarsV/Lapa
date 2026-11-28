@@ -1,0 +1,270 @@
+# Outliner FAQ
+
+Plain-language answers about what Outliner is, what has been built, and how it works. For the short technical version, see `README.md`.
+
+## The basics
+
+### What is Outliner?
+
+A Mac app for writing in your Obsidian vault as an outline, the way Roam and Logseq work. Every line is a bullet (a "block"), and blocks can sit inside other blocks.
+
+It opens the same markdown files Obsidian uses. There is no second copy of your notes, no database, nothing to import or export.
+
+### Why does it exist?
+
+You like Obsidian's files and structure but prefer to write in an outliner. Logseq's new version stores notes in a database instead of plain files, so it no longer fits. Outliner gives you the Logseq way of writing on top of normal Obsidian files.
+
+### What does it take from Obsidian, and what from Logseq?
+
+| From Obsidian | From Logseq |
+|---|---|
+| Your folders and subfolders, as they are | Outline-first writing |
+| Page properties (the YAML block at the top of a note) | Block properties |
+| `[[wikilinks]]` | Block references |
+| Daily notes and templates | Supertags |
+| Callouts, quotes, headings, bold, italics | The journal as one long scroll |
+
+### Is it a real Mac app?
+
+Yes. It is written in Swift using Apple's own toolkit, so it starts fast and scrolls fast. It is not a web page inside a window. It is Mac only; there is no iPhone version.
+
+### Where does it live?
+
+- The project (code): `~/Developer/Outliner`
+- The app you launch: `~/Developer/Outliner/Outliner.app`
+- Your notes: still in your vault, untouched in place
+
+## Your notes and safety
+
+### Can I still open my notes in Obsidian?
+
+Yes. The files are ordinary markdown. You can use both apps on the same vault.
+
+### Will my notes look different in Obsidian?
+
+Mostly no. Three things look a bit raw there, and that is expected:
+
+- Block properties show as plain text lines like `status:: active`.
+- Query blocks show as the text `{{query ...}}` instead of a list of results.
+- Notes written as outlines are all bullets.
+
+Block references and `^ids` are standard Obsidian and work normally there.
+
+### Does it change notes I only look at?
+
+No. A note you open and do not edit stays exactly the same, byte for byte. When you do edit, only the lines you touched change. The YAML block at the top is kept exactly as it was unless you edit a property.
+
+### How does saving work?
+
+It saves by itself about half a second after you stop typing. There is no save button.
+
+### What if I edit the same note in Obsidian at the same time?
+
+Outliner checks the file on disk every second or two. If the note changed elsewhere and you have not typed anything, it just reloads. If you both changed it, it asks which version to keep: yours or the one on disk.
+
+### Is there an undo?
+
+Yes, Cmd+Z and Shift+Cmd+Z, like any Mac app.
+
+## Writing
+
+### How do I write and arrange blocks?
+
+| Key | What it does |
+|---|---|
+| Enter | New block |
+| Tab | Move the block one level in |
+| Shift+Tab | Move the block one level out |
+| Ctrl+Cmd+Up / Down | Move the block up or down (its children come along) |
+| Option+Cmd+Left / Right | Collapse or expand a block's children |
+| Cmd+. | Zoom in: show only this block and its children |
+| Cmd+, | Zoom out |
+
+Collapsed blocks are remembered per note. That memory is kept by the app, not written into the file.
+
+### Does markdown formatting show properly?
+
+Yes. Bold, italics, strikethrough, highlight, inline code, headings, links, quotes, callouts and dividers are drawn as the finished thing, and the symbols (`**`, `#`, `>`) are hidden. They reappear on the line your cursor is on, so you can edit them.
+
+Quotes get a grey bar on the left. Callouts get a coloured box with a label; the colour follows the type (orange for warning, red for danger, green for tip or success, purple for question).
+
+The font is iA Writer Quattro.
+
+### What can I type to get help while writing?
+
+Four triggers open a small pick-list under the cursor:
+
+| Type | You get |
+|---|---|
+| `[[` | A list of notes to link to |
+| `#` | A list of tags and supertags |
+| `((` | A search across blocks, to reference one |
+| `/` | A menu of commands |
+
+### What are the slash commands?
+
+| Command | What it does |
+|---|---|
+| `/todo` `/done` | Task checkbox, open or finished |
+| `/idea` `/question` `/reminder` | Your `[I]`, `[?]` and `[*]` markers |
+| `/today` `/tomorrow` `/yesterday` | A link to that day's note |
+| `/time` | The current time |
+| `/link` `/ref` `/tag` | Start a note link, block reference or tag |
+| `/query` | A live list of matching blocks |
+| `/h1` `/h2` `/h3` | Headings |
+| `/callout` `/quote` `/code` `/divider` | Only offered on an empty line |
+
+## The Logseq features
+
+### What are page properties?
+
+The settings at the top of a note: Date, Category, Related and so on. Outliner shows them as a tidy panel above the note, and you can edit them there. They are saved in the same YAML block Obsidian reads.
+
+### What are block properties?
+
+Small labelled facts attached to one block instead of the whole page. In the file they are lines like this, tucked under the bullet:
+
+```markdown
+- Call Acme about renewal
+  status:: waiting
+  due:: 2026-12-04
+```
+
+In the app they are shown as neat label-and-value rows under the block, like in Logseq.
+
+### What is a block reference?
+
+A way to point at one specific block from somewhere else, so you do not have to copy the text.
+
+- Type `((`, search, and pick the block. Or put the cursor on a block and press Shift+Cmd+C to copy a reference to it (Shift+Cmd+E copies an embed).
+- The app adds a short id to the end of the original block (`^a1b2c3`) and inserts `[[Note#^a1b2c3]]` where you are.
+- The reference shows the original block's text. If the original changes, the reference follows.
+- A small number next to a block tells you how many places reference it. Click it to see them.
+
+### What is a supertag?
+
+A tag that comes with a form. Tag a block `#meeting` and it automatically gets the fields a meeting should have (for example date, attendees, outcome).
+
+You define a supertag with a normal note:
+
+```markdown
+---
+supertag: meeting
+---
+- date::
+- attendees::
+- outcome::
+```
+
+The note's top-level bullets are the fields. Add `extends: event` to the top to inherit all the fields of another supertag.
+
+### What is a tag page?
+
+Click a tag and you get every block in the vault carrying it, in one place. Two layouts:
+
+- **Table:** one row per block, one column per field.
+- **Board:** cards grouped into columns by one field, like a kanban. Drag a card to another column and the app rewrites that field in the note. There is also a "Move to" menu on each card.
+
+### What is a query block?
+
+A block that shows a live list of other blocks. For example:
+
+```markdown
+- {{query #meeting status:: open}}
+```
+
+You can mix a tag, a field and its value, plain words, and `todo` (only open tasks). The results are drawn under the line and are never saved into the file, so they are always current.
+
+## Views
+
+### What is the Journal? (Cmd+J)
+
+Your daily notes in one continuous scroll, newest first. "Load older" shows more. If today's note does not exist yet, a button creates it from your Obsidian daily template. Under the newest day there is an "On this day" section with what you wrote on the same date in past years.
+
+### What is the Tasks view? (Cmd+T)
+
+Every open task in the vault, plus your idea, question and reminder markers, in one list.
+
+### What is the Agenda? (Cmd+D)
+
+Blocks that have a date, in date order. A block lands here when it has a field such as `due::`, `deadline::`, `scheduled::` or `date::` with a date like `2026-12-04`, or a `📅 2026-12-04` mark. A small calendar on the side opens any day's journal.
+
+### How do I find a note? (Cmd+O)
+
+The sidebar shows all your folders and subfolders. The search box at the top filters notes as you type. Cmd+[ and Cmd+] go back and forward, like a browser.
+
+### How do I make a new note? (Cmd+N)
+
+Type a name and pick either a blank note (it starts with Date, Category and Related) or one of the notes in your `Templates` folder. The dialog tells you which folder it will be created in. Clicking a link to a note that does not exist offers the same dialog. An existing file is never overwritten.
+
+### What are backlinks?
+
+At the bottom of a note, a "Linked references" list of every other note that links to it. It catches up a few seconds after you save.
+
+## Setup and changes
+
+### How do I start it?
+
+```bash
+open ~/Developer/Outliner/Outliner.app
+```
+
+The first time, macOS may ask for permission to read your Documents folder. Say yes, otherwise it cannot see the vault.
+
+### How does it know where my vault is?
+
+It was told once and remembers. To point it at a different vault:
+
+```bash
+defaults write local.outliner vault "/path/to/vault"
+```
+
+### How do I change something in the app?
+
+The code is three files in `~/Developer/Outliner/Sources`:
+
+| File | What is in it |
+|---|---|
+| `Editing.swift` | The typing rules: what Enter, Tab and moving a block do |
+| `Views.swift` | The editor: how text looks, hiding symbols, collapse, zoom, pick-lists |
+| `main.swift` | Everything else: reading the vault, journal, tasks, agenda, tag pages, menus |
+
+After a change, rebuild:
+
+```bash
+~/Developer/Outliner/build.sh
+```
+
+If the build fails, your working app is left alone. You do not need Xcode. The easiest route is to open the folder in Claude Code and ask for the change; `CLAUDE.md` in the project tells it the rules.
+
+### How do I try changes without risking my notes?
+
+Never test on the real vault. This makes a small fake vault inside the project to play with:
+
+```bash
+~/Developer/Outliner/scripts/make-test-vault.sh
+```
+
+### Is it on GitHub?
+
+Not yet. The project is a git repository on this Mac with its history saved. Pushing it to a private GitHub repository is waiting on you installing and signing in to the `gh` tool.
+
+## Limits
+
+### What has not been tested?
+
+Everything was checked with automated typing, file comparisons and screenshots on a test vault. Real hands-on use is still thin: mouse clicks, dragging cards on the board, dialogs and menu shortcuts have not been tried by a person. Expect some rough edges in the first days, and tell Claude what you hit.
+
+### What is not built yet?
+
+- A side panel to open a second note next to the first
+- Editing values directly in the supertag table
+- Renaming a note and updating every link to it
+- "Unlinked references" (mentions of a note's name that are not links yet)
+- Embeds that show a block together with its children
+- Pictures and tables drawn inside the editor (they show as their markdown text)
+- An iPhone app
+
+### What other ideas are on the list?
+
+Quick capture from anywhere on the Mac, a Todoist round trip, a habit strip on the journal, people and company supertags, viewing a note as it was on an earlier date, asking Claude from inside a note, copying a block as an email, importing meeting notes, and resurfacing old notes. None of these are started.
