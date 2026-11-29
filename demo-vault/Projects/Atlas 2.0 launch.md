@@ -20,5 +20,5 @@ Category:
 
 > "We don't need more charts. We need to know who is drowning." (beta customer, week 3)
 
-### Being built right now
-- {{query #feature status:: Building}}
+### In progress right now
+- {{query #feature status:: In progress}}
