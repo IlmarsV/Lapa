@@ -119,35 +119,22 @@ final class Vault {
     /// A `{{query …}}` block: `#tag` picks a supertag's blocks, `key:: value` filters on a field,
     /// `todo` keeps open tasks, and any other words must appear in the block.
     func query(_ text: String) -> QueryResult {
-        var rest = text
-        var filters: [(String, String)] = []
-        let filter = rx("([A-Za-z][\\w\\-]*)::[ \\t]*(\"[^\"]*\"|\\S+)")
-        for m in filter.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length)).reversed() {
-            let ns = text as NSString
-            filters.append((ns.substring(with: m.range(at: 1)).lowercased(),
-                            ns.substring(with: m.range(at: 2)).trimmingCharacters(in: CharacterSet(charactersIn: "\"")).lowercased()))
-            rest = (rest as NSString).replacingCharacters(in: m.range, with: " ")
-        }
-        var tags: [String] = []
-        var words: [String] = []
-        var openOnly = false
-        for token in rest.lowercased().split(separator: " ").map(String.init) {
-            if token.hasPrefix("#"), token.count > 1 { tags.append(String(token.dropFirst())) }
-            else if token == "todo" || token == "task" || token == "tasks" { openOnly = true }
-            else { words.append(token) }
-        }
+        let q = parseQuery(text)
+        let tags = q.tags
+        let openOnly = q.openOnly
+        let words = q.keys.isEmpty ? q.segments[0] : []
         var found: [(Note, String, String)] = []     // note, text, raw
         if let first = tags.first {
             for item in instances(of: first) {
                 let low = item.raw.lowercased()
-                guard tags.dropFirst().allSatisfy({ low.contains("#" + $0) }), words.allSatisfy({ low.contains($0) }),
-                      filters.allSatisfy({ item.props[$0.0]?.lowercased().contains($0.1) == true }),
+                guard tags.dropFirst().allSatisfy({ low.contains("#" + $0) }),
+                      queryMatches(q, line: low, props: item.props),
                       !openOnly || low.contains("[ ]") else { continue }
                 found.append((item.note, item.text, item.raw))
             }
         } else if openOnly {
             for hit in lines where hit.mark == " " && words.allSatisfy({ hit.lower.contains($0) }) { found.append((hit.note, hit.text, hit.raw)) }
-        } else if !words.isEmpty, filters.isEmpty {
+        } else if !words.isEmpty, q.keys.isEmpty {
             for hit in lines where hit.isItem && !hit.lower.contains("{{query") && words.allSatisfy({ hit.lower.contains($0) }) {
                 found.append((hit.note, hit.text, hit.raw))
             }

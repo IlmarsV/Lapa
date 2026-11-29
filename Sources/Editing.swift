@@ -498,6 +498,69 @@ func applyEdit(_ text: String, _ e: Edit?) -> String {
     return (text as NSString).replacingCharacters(in: e.range, with: e.text)
 }
 
+// MARK: - Queries
+
+/// A `{{query …}}` split into its parts. `segments` holds the loose words around the `key::` markers:
+/// segments[0] comes before the first key, segments[i] sits between key i-1 and key i, and the last
+/// one follows the last key. A segment after a key starts with that key's value.
+struct ParsedQuery {
+    var tags: [String] = []
+    var openOnly = false
+    var keys: [String] = []
+    var segments: [[String]] = [[]]
+}
+
+func parseQuery(_ text: String) -> ParsedQuery {
+    var q = ParsedQuery()
+    let spaced = text.lowercased().replacingOccurrences(of: "::", with: ":: ") as NSString
+    let token = rx("\"([^\"]*)\"|[^\\s\"]+")
+    for m in token.matches(in: spaced as String, range: NSRange(location: 0, length: spaced.length)) {
+        if m.range(at: 1).location != NSNotFound {            // a quoted phrase stays one piece
+            q.segments[q.segments.count - 1].append(spaced.substring(with: m.range(at: 1)))
+            continue
+        }
+        let t = spaced.substring(with: m.range)
+        if t.hasSuffix("::"), t.count > 2 {
+            q.keys.append(String(t.dropLast(2)))
+            q.segments.append([])
+        } else if t.hasPrefix("#"), t.count > 1 {
+            q.tags.append(String(t.dropFirst()))
+        } else if q.keys.isEmpty, t == "todo" || t == "task" || t == "tasks" {
+            q.openOnly = true
+        } else {
+            q.segments[q.segments.count - 1].append(t)
+        }
+    }
+    return q
+}
+
+/// Whether a block passes the query's field filters and loose words. `line` is the block's line and
+/// `props` its fields, both lowercased keys. Values and field names may be several words long:
+/// a key takes as many of the words in front of it as make a real field name, and a value takes as
+/// many of the words behind it as the field really contains. Whatever is left must appear in the line.
+func queryMatches(_ q: ParsedQuery, line: String, props: [String: String]) -> Bool {
+    var segs = q.segments
+    for (i, short) in q.keys.enumerated() {
+        var key = short
+        for n in stride(from: segs[i].count, through: 1, by: -1) {
+            let long = (segs[i].suffix(n) + [short]).joined(separator: " ")
+            if props[long] != nil { key = long; segs[i].removeLast(n); break }
+        }
+        guard let value = props[key]?.lowercased() else { return false }
+        let after = segs[i + 1]
+        if after.isEmpty { continue }
+        var taken = 0
+        for n in stride(from: after.count, through: 1, by: -1) where value.contains(after.prefix(n).joined(separator: " ")) {
+            taken = n
+            break
+        }
+        if taken == 0 { return false }
+        segs[i + 1] = Array(after.dropFirst(taken))
+    }
+    let low = line.lowercased()
+    return segs.allSatisfy { $0.allSatisfy { low.contains($0) } }
+}
+
 func runSelfTest() -> Bool {
     var failed = 0
     func check(_ name: String, _ got: String, _ want: String) {
@@ -581,6 +644,23 @@ func runSelfTest() -> Bool {
     check("block ref id", rm.map { (refLine as NSString).substring(with: $0.range(at: 2)) } ?? "", "a1b2")
     check("block text", blockTexts(in: "- [ ] Call them **today** ^x9\n\t- other\nplain para ^p1\n")["x9"] ?? "", "Call them **today**")
     check("block text para", blockTexts(in: "plain para ^p1\n")["p1"] ?? "", "plain para")
+    func qm(_ query: String, _ line: String, _ props: [String: String]) -> String {
+        String(queryMatches(parseQuery(query), line: line, props: props))
+    }
+    let qp = ["status": "In progress", "next step": "map their 6 inboxes", "owner": "[[Tomas Reyes]]"]
+    check("query one word", qm("#f status:: progress", "- a #f", qp), "true")
+    check("query two words", qm("#f status:: In progress", "- a #f", qp), "true")
+    check("query quoted", qm("#f status:: \"In progress\"", "- a #f", qp), "true")
+    check("query wrong value", qm("#f status:: Done", "- a #f", qp), "false")
+    check("query value then word", qm("#f status:: In progress inbox", "- shared inbox #f", qp), "true")
+    check("query value then missing word", qm("#f status:: In progress billing", "- shared inbox #f", qp), "false")
+    check("query two word key", qm("#f next step:: map their", "- a #f", qp), "true")
+    check("query two filters", qm("#f status:: In progress owner:: tomas", "- a #f", qp), "true")
+    check("query two filters one wrong", qm("#f status:: In progress owner:: priya", "- a #f", qp), "false")
+    check("query no space", qm("#f status::progress", "- a #f", qp), "true")
+    check("query missing field", qm("#f due:: 2026", "- a #f", qp), "false")
+    check("query words only", qm("shared inbox", "- shared inbox #f", [:]), "true")
+    check("query todo flag", String(parseQuery("todo bank").openOnly), "true")
     print(failed == 0 ? "selftest: all checks passed" : "selftest: \(failed) failed")
     return failed == 0
 }
