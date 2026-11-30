@@ -1,10 +1,10 @@
-# Outliner FAQ
+# Lapa FAQ
 
-Plain-language answers about what Outliner is, what has been built, and how it works. For the short technical version, see `README.md`.
+Plain-language answers about what Lapa is, what has been built, and how it works. For the short technical version, see `README.md`.
 
 ## The basics
 
-### What is Outliner?
+### What is Lapa?
 
 A Mac app for writing in your Obsidian vault as an outline, the way Roam and Logseq work. Every line is a bullet (a "block"), and blocks can sit inside other blocks.
 
@@ -12,7 +12,7 @@ It opens the same markdown files Obsidian uses. There is no second copy of your 
 
 ### Why does it exist?
 
-You like Obsidian's files and structure but prefer to write in an outliner. Logseq's new version stores notes in a database instead of plain files, so it no longer fits. Outliner gives you the Logseq way of writing on top of normal Obsidian files.
+You like Obsidian's files and structure but prefer to write in an outliner. Logseq's new version stores notes in a database instead of plain files, so it no longer fits. Lapa gives you the Logseq way of writing on top of normal Obsidian files.
 
 ### What does it take from Obsidian, and what from Logseq?
 
@@ -30,8 +30,8 @@ Yes. It is written in Swift using Apple's own toolkit, so it starts fast and scr
 
 ### Where does it live?
 
-- The project (code): `~/Developer/Outliner`
-- The app you launch: `~/Developer/Outliner/Outliner.app`
+- The project (code): `~/Developer/Lapa`
+- The app you launch: `~/Developer/Lapa/Lapa.app`
 - Your notes: still in your vault, untouched in place
 
 ## Your notes and safety
@@ -60,7 +60,7 @@ It saves by itself about half a second after you stop typing. There is no save b
 
 ### What if I edit the same note in Obsidian at the same time?
 
-Outliner checks the file on disk every second or two. If the note changed elsewhere and you have not typed anything, it just reloads. If you both changed it, it asks which version to keep: yours or the one on disk.
+Lapa checks the file on disk every second or two. If the note changed elsewhere and you have not typed anything, it just reloads. If you both changed it, it asks which version to keep: yours or the one on disk.
 
 ### Is there an undo?
 
@@ -88,7 +88,7 @@ Yes. Bold, italics, strikethrough, highlight, inline code, headings, links, quot
 
 Quotes get a grey bar on the left. Callouts get a coloured box with a label; the colour follows the type (orange for warning, red for danger, green for tip or success, purple for question).
 
-The font is iA Writer Quattro.
+The font is iA Writer Quattro unless you pick another one in Settings.
 
 ### What can I type to get help while writing?
 
@@ -118,7 +118,7 @@ Four triggers open a small pick-list under the cursor:
 
 ### What are page properties?
 
-The settings at the top of a note: Date, Category, Related and so on. Outliner shows them as a tidy panel above the note, and you can edit them there. They are saved in the same YAML block Obsidian reads.
+The settings at the top of a note: Date, Category, Related and so on. Lapa shows them as a tidy panel above the note, and you can edit them there. They are saved in the same YAML block Obsidian reads.
 
 ### What are block properties?
 
@@ -201,38 +201,88 @@ Type a name and pick either a blank note (it starts with Date, Category and Rela
 
 At the bottom of a note, a "Linked references" list of every other note that links to it. It catches up a few seconds after you save.
 
+## Toolbar
+
+### What do the buttons at the top do?
+
+| Button | What it does |
+|---|---|
+| Back, Forward | Like a browser (Cmd+[ and Cmd+]) |
+| Today | Opens today's daily note. If it does not exist yet, it is created from your daily template (Shift+Cmd+J) |
+| Calendar | A month view. Days with a daily note have a dot. Click a day to open it; an empty day asks before creating it |
+| New note | Asks for a name, starting with today's date, and which template to use (Cmd+N) |
+| Templates | "New note from" a template, shown with the folder it will be filed in. "Insert into this note" drops a template's body where your cursor is |
+| Quick capture | One line straight into today's daily note under Tasks, as a task, idea, question or reminder (Option+Cmd+N) |
+| Attach | Pick a file. It is copied into your attachments folder and embedded where your cursor is |
+| Collapse all, Expand all | Folds or unfolds every block |
+| Pin | Keeps this note in a "Pinned" group at the top of the sidebar |
+| Properties | Shows or hides the properties panel above notes |
+| Side panel | Opens this note in a second pane on the right, so you can go elsewhere in the main one (Option+Cmd+S). Shift+click any link to open it there |
+| Random note | Opens a note at random (not daily notes or templates) |
+| Open in Obsidian | Opens the same note in Obsidian, useful for Bases |
+| Settings | The gear (Option+Cmd+,) |
+
+Buttons that need a folder you have not set are not shown. With no daily notes folder there is no Today, Calendar or Quick capture, and the Journal leaves the sidebar.
+
+### Does a new note get linked from today's daily note?
+
+Yes, if today's daily note exists and has a "Todays notes" heading: one line, `- [[Note name]]`, is added at the end of that section. No heading, no change. You can turn this off in Settings, New notes.
+
+## Settings
+
+### What can I change?
+
+| Tab | What is there |
+|---|---|
+| General | What opens at launch (journal, last note, a chosen note), how fast it saves, which vault |
+| Appearance | Font, code font, size (also Cmd+= and Cmd+-), line spacing, text width, light or dark, accent colour, background, how strong bullets and guide lines are, and whether markdown symbols are hidden |
+| Folders | Daily notes on or off with their folder and template, where new notes go, templates, attachments, new supertag definitions, hidden folders, and which folder each template files into |
+| New notes | Date at the start of the name, which properties a blank note starts with, the link from today's daily note |
+
+Changes apply straight away.
+
+### How does it know my folders?
+
+It reads Obsidian's own settings first and marks those "From Obsidian". If Obsidian has nothing set, it looks for a folder with an obvious name ("Found by name"). You can override any of them, and "Reset" goes back to automatic.
+
+### Where are settings saved?
+
+In the app's own preferences on this Mac. Nothing is written into your notes or into Obsidian's settings folder.
+
 ## Setup and changes
 
 ### How do I start it?
 
 ```bash
-open ~/Developer/Outliner/Outliner.app
+open ~/Developer/Lapa/Lapa.app
 ```
 
 The first time, macOS may ask for permission to read your Documents folder. Say yes, otherwise it cannot see the vault.
 
 ### How does it know where my vault is?
 
-It was told once and remembers. To point it at a different vault:
+It was told once and remembers. To point it at a different vault, open Settings, General, and press Change next to the vault folder.
 
-```bash
-defaults write local.outliner vault "/path/to/vault"
-```
+### Why is it called Lapa?
+
+Lapa is Latvian for both "leaf" and "page". The app was called Outliner while it was being built.
 
 ### How do I change something in the app?
 
-The code is three files in `~/Developer/Outliner/Sources`:
+The code is five files in `~/Developer/Lapa/Sources`:
 
 | File | What is in it |
 |---|---|
 | `Editing.swift` | The typing rules: what Enter, Tab and moving a block do |
 | `Views.swift` | The editor: how text looks, hiding symbols, collapse, zoom, pick-lists |
-| `main.swift` | Everything else: reading the vault, journal, tasks, agenda, tag pages, menus |
+| `main.swift` | Reading the vault, journal, tasks, agenda, tag pages, menus |
+| `Settings.swift` | The Settings window and what is read from Obsidian |
+| `Toolbar.swift` | The toolbar buttons and what each one does |
 
 After a change, rebuild:
 
 ```bash
-~/Developer/Outliner/build.sh
+~/Developer/Lapa/build.sh
 ```
 
 If the build fails, your working app is left alone. You do not need Xcode. The easiest route is to open the folder in Claude Code and ask for the change; `CLAUDE.md` in the project tells it the rules.
@@ -242,7 +292,7 @@ If the build fails, your working app is left alone. You do not need Xcode. The e
 Never test on the real vault. This makes a small fake vault inside the project to play with:
 
 ```bash
-~/Developer/Outliner/scripts/make-test-vault.sh
+~/Developer/Lapa/scripts/make-test-vault.sh
 ```
 
 ### Is it on GitHub?
@@ -257,7 +307,6 @@ Everything was checked with automated typing, file comparisons and screenshots o
 
 ### What is not built yet?
 
-- A side panel to open a second note next to the first
 - Editing values directly in the supertag table
 - Renaming a note and updating every link to it
 - "Unlinked references" (mentions of a note's name that are not links yet)

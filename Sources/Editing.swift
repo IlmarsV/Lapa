@@ -561,6 +561,70 @@ func queryMatches(_ q: ParsedQuery, line: String, props: [String: String]) -> Bo
     return segs.allSatisfy { $0.allSatisfy { low.contains($0) } }
 }
 
+/// Adds `line` as the last entry of the section under a heading whose title is one of `headings`
+/// (compared without case, apostrophes or trailing punctuation). Only that one line is added.
+/// With no such heading: appended to the end when `appendIfMissing`, otherwise nil.
+func insertUnderHeading(_ text: String, headings: [String], line: String, appendIfMissing: Bool) -> String? {
+    func norm(_ t: String) -> String {
+        t.lowercased().replacingOccurrences(of: "'", with: "").replacingOccurrences(of: "’", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: " :#\t"))
+    }
+    let wanted = Set(headings.map(norm))
+    var lines = text.components(separatedBy: "\n")
+    var fence = false
+    var at: Int?
+    for (i, l) in lines.enumerated() {
+        let t = l.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("```") { fence.toggle(); continue }
+        if !fence, t.hasPrefix("#"), t.drop(while: { $0 == "#" }).hasPrefix(" "), wanted.contains(norm(String(t.drop(while: { $0 == "#" })))) { at = i; break }
+    }
+    guard let h = at else {
+        guard appendIfMissing else { return nil }
+        if text.isEmpty { return line + "\n" }
+        return text + (text.hasSuffix("\n") ? "" : "\n") + line + "\n"
+    }
+    // The section runs to the next heading. The new line goes after its last line that has text.
+    var end = lines.count
+    fence = false
+    for i in (h + 1)..<lines.count {
+        let t = lines[i].trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("```") { fence.toggle(); continue }
+        if !fence, t.hasPrefix("#"), t.drop(while: { $0 == "#" }).hasPrefix(" ") { end = i; break }
+    }
+    var last = h
+    for i in (h + 1)..<end where !lines[i].trimmingCharacters(in: .whitespaces).isEmpty { last = i }
+    lines.insert(line, at: last + 1)
+    if last + 1 == lines.count - 1 { lines.append("") }      // keep the file ending in a line break
+    return lines.joined(separator: "\n")
+}
+
+/// The folder a template most likely files into: the only folder whose name contains the
+/// template's first word ("Meeting template" -> "4. Meeting Notes"). Nil when none or several match.
+func guessTemplateFolder(template: String, folders: [String]) -> String? {
+    var word = (template.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).first { !$0.isEmpty }) ?? ""
+    if word.hasSuffix("s") { word = String(word.dropLast()) }
+    guard word.count >= 4, word != "templat", word != "daily", word != "note" else { return nil }
+    let hits = folders.filter { ($0.components(separatedBy: "/").last ?? "").lowercased().contains(word) && !$0.lowercased().hasSuffix("templates") }
+    return hits.count == 1 ? hits[0] : nil
+}
+
+/// "photo.png" -> "photo 2.png" when the name is taken.
+func freeFileName(_ name: String, taken: (String) -> Bool) -> String {
+    guard taken(name) else { return name }
+    let ext = (name as NSString).pathExtension
+    let base = (name as NSString).deletingPathExtension
+    var n = 2
+    while taken(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)") { n += 1 }
+    return ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)"
+}
+
+/// The frontmatter a blank note starts with, from a list such as "Date, Category, Related".
+func blankNoteText(props: String, today: String) -> String {
+    let keys = props.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    guard !keys.isEmpty else { return "- " }
+    return "---\n" + keys.map { $0.lowercased() == "date" ? "\($0): \(today)" : "\($0):" }.joined(separator: "\n") + "\n---\n- "
+}
+
 func runSelfTest() -> Bool {
     var failed = 0
     func check(_ name: String, _ got: String, _ want: String) {
@@ -661,6 +725,20 @@ func runSelfTest() -> Bool {
     check("query missing field", qm("#f due:: 2026", "- a #f", qp), "false")
     check("query words only", qm("shared inbox", "- shared inbox #f", [:]), "true")
     check("query todo flag", String(parseQuery("todo bank").openOnly), "true")
+    let daily = "---\nSleep:\n---\n### Daily Log\n___\n- wrote\n\n### Tasks\n___\n- [ ] a\n\n### Todays notes\n"
+    check("capture under Tasks", insertUnderHeading(daily, headings: ["Tasks"], line: "- [ ] b", appendIfMissing: true) ?? "nil",
+          "---\nSleep:\n---\n### Daily Log\n___\n- wrote\n\n### Tasks\n___\n- [ ] a\n- [ ] b\n\n### Todays notes\n")
+    check("link under empty last section", insertUnderHeading(daily, headings: ["Today's notes", "Todays notes"], line: "- [[N]]", appendIfMissing: false) ?? "nil",
+          daily + "- [[N]]\n")
+    check("no heading, no append", insertUnderHeading("- a\n", headings: ["Todays notes"], line: "- [[N]]", appendIfMissing: false) ?? "nil", "nil")
+    check("no heading, append", insertUnderHeading("- a", headings: ["Tasks"], line: "- [ ] b", appendIfMissing: true) ?? "nil", "- a\n- [ ] b\n")
+    check("heading in code fence ignored", insertUnderHeading("```\n### Tasks\n```\n", headings: ["Tasks"], line: "- x", appendIfMissing: false) ?? "nil", "nil")
+    check("template folder guess", guessTemplateFolder(template: "Meeting template", folders: ["3. Daily Notes", "4. Meeting Notes", "5. Notes"]) ?? "nil", "4. Meeting Notes")
+    check("template folder guess plural", guessTemplateFolder(template: "People template", folders: ["2. Resources/People folder", "5. Notes"]) ?? "nil", "2. Resources/People folder")
+    check("template folder guess ambiguous", guessTemplateFolder(template: "Meeting template", folders: ["Meetings", "Old meetings"]) ?? "nil", "nil")
+    check("free file name", freeFileName("a.png", taken: { ["a.png", "a 2.png"].contains($0) }), "a 3.png")
+    check("blank note text", blankNoteText(props: "Date, Category", today: "2026-11-30"), "---\nDate: 2026-11-30\nCategory:\n---\n- ")
+    check("blank note without properties", blankNoteText(props: " ", today: "2026-11-30"), "- ")
     print(failed == 0 ? "selftest: all checks passed" : "selftest: \(failed) failed")
     return failed == 0
 }

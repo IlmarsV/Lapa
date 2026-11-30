@@ -3,27 +3,36 @@ import AppKit
 // MARK: - Theme
 
 enum Theme {
-    static let size: CGFloat = 15
+    static var size: CGFloat = 15
     static let tab: CGFloat = 28
-    static let column: CGFloat = 760
-    static let font = named(bold: false, size: size)
-    static let bold = named(bold: true, size: size)
-    static let small = named(bold: false, size: 13)
-    static let mono = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    static var column: CGFloat = 760
+    static var lineHeight: CGFloat = 1.22
+    static var family = "iA Writer Quattro S"
+    static var monoFamily = ""
+    static var livePreview = true
+    static var font = NSFont.systemFont(ofSize: 15)
+    static var bold = NSFont.boldSystemFont(ofSize: 15)
+    static var small = NSFont.systemFont(ofSize: 13)
+    static var mono = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
     static let text = NSColor.textColor
     static let muted = NSColor.secondaryLabelColor
     static let faint = NSColor.tertiaryLabelColor
-    static let guide = NSColor.separatorColor
-    static let link = NSColor(name: nil) { appearance in
+    static var guide = NSColor.separatorColor
+    static var bullet = NSColor.textColor
+    static var background = NSColor.textBackgroundColor
+    static let defaultLink = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             ? NSColor(srgbRed: 0.47, green: 0.74, blue: 0.90, alpha: 1)
             : NSColor(srgbRed: 0.09, green: 0.40, blue: 0.60, alpha: 1)
     }
+    static var link = defaultLink
+    static var spaceW: CGFloat = 4
+    static var dashW: CGFloat = 6
 
     static func named(bold: Bool, size: CGFloat) -> NSFont {
-        if let f = NSFontManager.shared.font(withFamily: "iA Writer Quattro S", traits: bold ? .boldFontMask : [],
-                                             weight: bold ? 9 : 5, size: size) {
-            return f
+        if family == "System" { return NSFont.systemFont(ofSize: size, weight: bold ? .bold : .regular) }
+        for name in [family, "iA Writer Quattro S"] {
+            if let f = NSFontManager.shared.font(withFamily: name, traits: bold ? .boldFontMask : [], weight: bold ? 9 : 5, size: size) { return f }
         }
         return NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .bold : .regular)
     }
@@ -31,8 +40,68 @@ enum Theme {
     static func width(_ s: String, _ font: NSFont = Theme.font) -> CGFloat {
         (s as NSString).size(withAttributes: [.font: font]).width
     }
-    static let spaceW = width(" ")
-    static let dashW = width("-")
+
+    static func color(hex: String) -> NSColor? {
+        let h = hex.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+        guard h.count == 6, let v = UInt32(h, radix: 16) else { return nil }
+        return NSColor(srgbRed: CGFloat((v >> 16) & 255) / 255, green: CGFloat((v >> 8) & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+    }
+
+    static func hex(_ color: NSColor) -> String {
+        guard let c = color.usingColorSpace(.sRGB) else { return "" }
+        return String(format: "#%02x%02x%02x", Int(round(c.redComponent * 255)), Int(round(c.greenComponent * 255)), Int(round(c.blueComponent * 255)))
+    }
+
+    private static func pair(light: String, dark: String) -> NSColor {
+        NSColor(name: nil) { appearance in
+            (appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? color(hex: dark) : color(hex: light)) ?? .textBackgroundColor
+        }
+    }
+
+    /// Reads every look setting. Called at launch and whenever a setting changes.
+    static func apply(_ s: Settings) {
+        size = CGFloat(Double(s.get("size")) ?? 15)
+        size = min(28, max(11, size))
+        family = s.get("font")
+        monoFamily = s.get("codeFont")
+        lineHeight = CGFloat(Double(s.get("lineSpacing")) ?? 1.22)
+        livePreview = s.get("livePreview") != "0"
+        switch s.get("width") {
+        case "narrow": column = 620
+        case "wide": column = 940
+        case "full": column = 4000
+        default: column = 760
+        }
+        font = named(bold: false, size: size)
+        bold = named(bold: true, size: size)
+        small = named(bold: false, size: max(10, size - 2))
+        mono = NSFontManager.shared.font(withFamily: monoFamily, traits: [], weight: 5, size: max(10, size - 2))
+            ?? NSFont.monospacedSystemFont(ofSize: max(10, size - 2), weight: .regular)
+        spaceW = width(" ")
+        dashW = width("-")
+        link = color(hex: s.get("accent")) ?? defaultLink
+        switch s.get("guides") {
+        case "faint":
+            guide = NSColor.labelColor.withAlphaComponent(0.05)
+            bullet = NSColor.tertiaryLabelColor
+        case "strong":
+            guide = NSColor.labelColor.withAlphaComponent(0.30)
+            bullet = NSColor.textColor
+        default:
+            guide = NSColor.separatorColor
+            bullet = NSColor.textColor
+        }
+        switch s.get("background") {
+        case "warm": background = pair(light: "faf6ee", dark: "1f1d1a")
+        case "grey": background = pair(light: "f1f1f1", dark: "232325")
+        case let other: background = color(hex: other) ?? .textBackgroundColor
+        }
+        switch s.get("theme") {
+        case "light": NSApp.appearance = NSAppearance(named: .aqua)
+        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        default: NSApp.appearance = nil
+        }
+    }
 }
 
 extension NSAttributedString.Key {
@@ -134,7 +203,7 @@ func restyle(_ ts: NSTextStorage, _ edited: NSRange, zoom: Int = 0) {
         let level = shownTabs + spaces / unitSpaces
         let leadW = CGFloat(shownTabs) * Theme.tab + CGFloat(spaces) * Theme.spaceW
         let ps = NSMutableParagraphStyle()
-        ps.lineHeightMultiple = 1.22
+        ps.lineHeightMultiple = Theme.lineHeight
         ps.paragraphSpacing = 5
         // Zoomed in: the first `zoom` tabs of every line collapse to nothing.
         ps.tabStops = zoom > 0
@@ -173,7 +242,7 @@ func restyle(_ ts: NSTextStorage, _ edited: NSRange, zoom: Int = 0) {
         } else if info.isItem {
             ps.headIndent = leadW + Theme.width(info.marker)
         } else if let h = head {
-            let sizes: [CGFloat] = [24, 20, 18, 16, 15, 15]
+            let sizes: [CGFloat] = [1.6, 1.34, 1.2, 1.07, 1, 1].map { ($0 * Theme.size).rounded() }
             attrs[.font] = Theme.named(bold: true, size: sizes[min(h.range(at: 1).length, 6) - 1])
             ps.paragraphSpacingBefore = 10
         } else if isQuote, let type = callout {
@@ -221,7 +290,8 @@ func restyle(_ ts: NSTextStorage, _ edited: NSRange, zoom: Int = 0) {
             if let task = info.task {
                 let box = NSRange(location: markerStart + (info.marker as NSString).length, length: 3)
                 let mark = String(task.dropFirst().prefix(1))
-                ts.addAttributes([.olTask: mark, .foregroundColor: NSColor.clear, .cursor: NSCursor.pointingHand], range: at(box))
+                ts.addAttributes([.olTask: mark, .foregroundColor: NSColor.clear, .cursor: NSCursor.pointingHand,
+                                  .font: NSFont.monospacedSystemFont(ofSize: Theme.size, weight: .regular)], range: at(box))   // a fixed width, whatever the text font
                 if mark.lowercased() == "x" {
                     let rest = NSRange(location: info.textStart, length: NSMaxRange(info.content) - info.textStart)
                     ts.addAttributes([.foregroundColor: Theme.faint, .strikethroughStyle: NSUnderlineStyle.single.rawValue], range: rest)
@@ -472,6 +542,23 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
             loc = NSMaxRange(info.range)
             if info.range.length == 0 { break }
         }
+    }
+
+    /// Collapses every outermost block that has something nested under it.
+    func foldAll() {
+        let s = string as NSString
+        var loc = 0
+        while loc < s.length {
+            let info = lineInfo(s, loc)
+            var next = NSMaxRange(info.range)
+            if let r = foldRange(at: loc) {
+                setFold(at: loc, folded: true, notify: false)
+                next = max(next, NSMaxRange(r))
+            }
+            if next <= loc { break }
+            loc = next
+        }
+        onFoldChange?()
     }
 
     func unfoldAll() {
@@ -847,7 +934,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
                 if ch != 10 && ch != 13 { property = .null }
             } else if let role = all[.olRef] as? Int {
                 property = role == 1 ? .controlCharacter : .null
-            } else if all[.olHidden] != nil, !(activeRange.map { NSLocationInRange(c, $0) } ?? false) {
+            } else if Theme.livePreview, all[.olHidden] != nil, !(activeRange.map { NSLocationInRange(c, $0) } ?? false) {
                 property = .null
             }
             guard let p = property else { continue }
@@ -941,7 +1028,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
 
     /// Gives the line that reads `raw` a block id (keeping the caret where it is) and returns the id.
     func ensureBlockId(lineReading raw: String) -> String? {
-        guard isEditable, let result = Outliner.ensureBlockId(in: string, raw: raw) else { return nil }
+        guard isEditable, let result = Lapa.ensureBlockId(in: string, raw: raw) else { return nil }
         guard result.text != string else { return result.id }
         let s = string as NSString
         var loc = 0
@@ -1113,7 +1200,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
             // A hidden character has no glyph of its own, so measure from the first shown one on its line.
             var c = min(loc, ts.length - 1)
             let end = NSMaxRange(lineInfo(s, c).content)
-            while c < end, c < ts.length - 1, ts.attribute(.olHidden, at: c, effectiveRange: nil) != nil, !editing(c) { c += 1 }
+            while c < end, c < ts.length - 1, Theme.livePreview, ts.attribute(.olHidden, at: c, effectiveRange: nil) != nil, !editing(c) { c += 1 }
             return lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: c), effectiveRange: nil)
         }
         func indent(_ loc: Int) -> CGFloat {
@@ -1211,7 +1298,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
             let g = lm.glyphIndexForCharacter(at: range.location)
             let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
             let loc = lm.location(forGlyphAt: g)
-            let box = NSRect(x: origin.x + frag.minX + loc.x + 2, y: origin.y + frag.minY + loc.y - 12.5, width: 14, height: 14)
+            let box = NSRect(x: origin.x + frag.minX + loc.x + 2, y: origin.y + frag.minY + loc.y - Theme.font.capHeight / 2 - 7, width: 14, height: 14)
             let path = NSBezierPath(roundedRect: box, xRadius: 3.5, yRadius: 3.5)
             if mark.lowercased() == "x" {
                 Theme.link.setFill()
@@ -1236,7 +1323,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
                 }
             }
         }
-        Theme.text.setFill()
+        Theme.bullet.setFill()
         ts.enumerateAttribute(.olBullet, in: lines) { value, range, _ in
             guard value != nil, !collapsedAway(range.location) else { return }
             let g = lm.glyphIndexForCharacter(at: range.location)
@@ -1247,7 +1334,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
             if self.isFolded(at: range.location) {      // a ring marks a collapsed block
                 Theme.guide.setFill()
                 NSBezierPath(ovalIn: NSRect(x: x - 7, y: y - 7, width: 14, height: 14)).fill()
-                Theme.text.setFill()
+                Theme.bullet.setFill()
             }
             NSBezierPath(ovalIn: NSRect(x: x - 2.5, y: y - 2.5, width: 5, height: 5)).fill()
         }
@@ -1292,15 +1379,16 @@ final class PropsView: NSView {
             key.font = Theme.small
             key.textColor = Theme.muted
             key.lineBreakMode = .byTruncatingTail
-            key.frame = NSRect(x: 6, y: y + 3, width: 170, height: 20)
+            let keyW = min(170, (width * 0.36).rounded())      // narrower in the side panel
+            key.frame = NSRect(x: 6, y: y + 3, width: keyW, height: 20)
             addSubview(key)
-            let frame = NSRect(x: 184, y: y + 2, width: max(60, width - 184), height: 22)
+            let frame = NSRect(x: keyW + 14, y: y + 2, width: max(60, width - keyW - 14), height: 22)
             let lower = p.value.lowercased()
             if p.list == nil && p.editable && (checkboxKeys.contains(p.key) || lower == "true" || lower == "false") {
                 let box = NSButton(checkboxWithTitle: "", target: self, action: #selector(ticked(_:)))
                 box.state = lower == "true" ? .on : .off
                 box.tag = i
-                box.frame = NSRect(x: 184, y: y + 2, width: 24, height: 22)
+                box.frame = NSRect(x: keyW + 14, y: y + 2, width: 24, height: 22)
                 addSubview(box)
             } else {
                 let field = NSTextField(string: PropsView.display(p))

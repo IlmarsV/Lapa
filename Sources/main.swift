@@ -177,16 +177,17 @@ final class Vault {
         return Array(out.sorted { $0.note.modified > $1.note.modified }.prefix(limit))
     }
 
-    /// Notes in a folder called "Templates", offered when creating a note.
+    /// Notes in the templates folder, offered when creating a note.
     var templates: [Note] {
-        notes.filter { $0.folder.components(separatedBy: "/").last?.lowercased() == "templates" }
+        guard let folder = Settings.shared.folder("templatesFolder").path else { return [] }
+        return notes.filter { $0.folder == folder || $0.folder.hasPrefix(folder + "/") }
     }
 
     /// The text a new note starts with: a template with its placeholders filled in, or the blank default.
     func newNoteText(name: String, template: Note?) -> String {
         let today = isoDay(offset: 0)
         guard let template = template, var text = try? String(contentsOf: template.url, encoding: .utf8) else {
-            return "---\nDate: \(today)\nCategory:\nRelated:\n---\n- "
+            return blankNoteText(props: Settings.shared.get("blankProps"), today: today)
         }
         let time = DateFormatter()
         time.dateFormat = "HH:mm"
@@ -263,20 +264,13 @@ final class Vault {
     func scan() -> [Node] {
         notes = []
         byName = [:]
+        folderPaths = []
+        let settings = Settings.shared
+        settings.reloadObsidian()       // hidden folders are needed before the walk
         let tree = children(of: root, rel: "")
-        dailyFolder = nil
-        if let data = try? Data(contentsOf: root.appendingPathComponent(".obsidian/daily-notes.json")),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let folder = json["folder"] as? String, !folder.isEmpty {
-            dailyFolder = root.appendingPathComponent(folder)
-            if let t = json["template"] as? String, !t.isEmpty {
-                let url = root.appendingPathComponent(t.hasSuffix(".md") ? t : t + ".md")
-                dailyTemplate = FileManager.default.fileExists(atPath: url.path) ? url : nil
-            }
-        }
-        if dailyFolder == nil, let n = tree.first(where: { $0.note == nil && $0.name.lowercased().contains("daily notes") }) {
-            dailyFolder = root.appendingPathComponent(n.path)
-        }
+        settings.folders = folderPaths
+        dailyFolder = settings.dailyFolder.map { root.appendingPathComponent($0) }
+        dailyTemplate = settings.dailyTemplate.path.map { root.appendingPathComponent($0) }
         if let data = try? Data(contentsOf: root.appendingPathComponent(".obsidian/types.json")),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let types = json["types"] as? [String: Any] {
@@ -285,6 +279,8 @@ final class Vault {
         }
         return tree
     }
+
+    private var folderPaths: [String] = []
 
     private func children(of dir: URL, rel: String) -> [Node] {
         let items = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
@@ -295,7 +291,8 @@ final class Vault {
             let name = u.lastPathComponent
             let path = rel.isEmpty ? name : rel + "/" + name
             if (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false {
-                if name == "node_modules" || u.pathExtension == "app" { continue }
+                if name == "node_modules" || u.pathExtension == "app" || Settings.shared.isHidden(path) { continue }
+                folderPaths.append(path)
                 folders.append(Node(name: name, path: path, children: children(of: u, rel: path)))
             } else if u.pathExtension.lowercased() == "md" {
                 let stamp = (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
@@ -482,6 +479,7 @@ final class PageView: NSView, NSTextViewDelegate {
     private var diskData = Data()
     private var modDate: Date?
     private(set) var dirty = false
+    var side = false                    // shown in the side panel
     private var saveTimer: Timer?
     private var zoomPrefix = ""         // body text before the block that is zoomed into
     private var zoomSuffix = ""         // body text after it
@@ -689,7 +687,7 @@ final class PageView: NSView, NSTextViewDelegate {
     func textDidChange(_ notification: Notification) {
         dirty = true
         saveTimer?.invalidate()
-        saveTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: false) { [weak self] _ in self?.save() }
+        saveTimer = Timer.scheduledTimer(withTimeInterval: Double(Settings.shared.get("autosave")) ?? 0.6, repeats: false) { [weak self] _ in self?.save() }
         app?.relayout()
     }
 
@@ -757,7 +755,8 @@ final class PageView: NSView, NSTextViewDelegate {
             pathLabel.frame = NSRect(x: 6, y: y, width: width - 6, height: 16)
             y += 26
         }
-        let ph = propsView.layout(width: width)
+        propsView.isHidden = !journal && !Settings.shared.isOn("showProps")
+        let ph = propsView.isHidden ? 0 : propsView.layout(width: width)
         propsView.frame = NSRect(x: 0, y: y, width: width, height: ph)
         if ph > 0 { y += ph + 14 }
         if isZoomed {
@@ -1326,38 +1325,51 @@ final class SidebarView: NSView {
 
 final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldDelegate {
     var vault: Vault!
-    private var window: NSWindow!
-    private let outline = NSOutlineView()
-    private let search = NSSearchField()
-    private let scroll = NSScrollView()
-    private let doc = FlippedView()
-    private var pages: [PageView] = []
-    private var roots: [Node] = []
-    private var results: [Node]?
-    private let journalNode = Node(name: "Journals", path: "", isJournal: true)
-    private var history: [String] = []
-    private var future: [String] = []
-    private var current = ""
-    private var started = false
-    private var reindexTimer: Timer?
-    private var tagView: TagView?
-    private var specialView: NSView?
-    private let agendaNode = Node(name: "Agenda", path: "agenda:")
-    private let tasksNode = Node(name: "Tasks", path: "tasks:")
-    private var journalLimit = 10
-    private let olderButton = NSButton(title: "Load older days", target: nil, action: nil)
-    private let todayButton = NSButton(title: "Start today’s note", target: nil, action: nil)
+    var window: NSWindow!
+    let outline = NSOutlineView()
+    let search = NSSearchField()
+    let scroll = NSScrollView()
+    let doc = FlippedView()
+    var pages: [PageView] = []
+    var roots: [Node] = []
+    var results: [Node]?
+    let journalNode = Node(name: "Journals", path: "", isJournal: true)
+    var history: [String] = []
+    var future: [String] = []
+    var current = ""
+    var started = false
+    var reindexTimer: Timer?
+    var tagView: TagView?
+    var specialView: NSView?
+    let agendaNode = Node(name: "Agenda", path: "agenda:")
+    let tasksNode = Node(name: "Tasks", path: "tasks:")
+    var journalLimit = 10
+    let olderButton = NSButton(title: "Load older days", target: nil, action: nil)
+    let todayButton = NSButton(title: "Start today’s note", target: nil, action: nil)
+    var split: NSSplitView!
+    let sideScroll = NSScrollView()
+    let sideDoc = FlippedView()
+    var sidePage: PageView?
+    let sideClose = NSButton(title: "Close side panel", target: nil, action: nil)
+    let pinnedNode = Node(name: "Pinned", path: "pinned:")
+    var settingsWindow: SettingsWindowController?
+    var popover: NSPopover?
+    var toolbarItems: [String: NSToolbarItem] = [:]
+    var allPages: [PageView] { pages + (sidePage.map { [$0] } ?? []) }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Settings.migrateFromOutliner()
         guard let root = locateVault() else { NSApp.terminate(nil); return }
+        Settings.shared = Settings(root: root)
+        Theme.apply(Settings.shared)
         vault = Vault(root: root)
         buildMenu()
         buildWindow()
         roots = vault.scan()
         outline.reloadData()
         reindex()
-        if let name = argument("--open") { open(name) } else { openJournal() }
-        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.pages.forEach { $0.checkDisk() } }
+        if let name = argument("--open") { open(name) } else { openAtLaunch() }
+        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.allPages.forEach { $0.checkDisk() } }
         NSApp.activate(ignoringOtherApps: true)
         started = true
         DispatchQueue.main.async { self.relayout() }
@@ -1383,27 +1395,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         if CommandLine.arguments.contains("--tag-test") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.tagTest() }
         }
+        if let text = argument("--capture-test") {      // what Quick capture does, without the popover
+            print("captured:", capture(text, mark: argument("--mark") ?? " "))
+        }
+        if let name = argument("--attach-test") { print("attached:", attach(URL(fileURLWithPath: name)) ?? "nothing") }
+        if let name = argument("--side") { DispatchQueue.main.async { self.openSide(name) } }
+        if let name = argument("--pin-test") { Settings.shared.pinned = [name]; rescan() }
+        if CommandLine.arguments.contains("--fold-all") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.collapseAll() } }
+        if let which = argument("--popover") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { which == "calendar" ? self.showCalendar(nil) : self.showCapture(nil) } }
+        if let tab = argument("--settings") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.showSettings(tab: Int(tab) ?? 0) } }
         if let path = argument("--snapshot") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.snapshot(to: path) }
         }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ notification: Notification) { pages.forEach { $0.save() } }
-    func applicationDidResignActive(_ notification: Notification) { pages.forEach { $0.save() } }
+    func applicationWillTerminate(_ notification: Notification) { allPages.forEach { $0.save() } }
+    func applicationDidResignActive(_ notification: Notification) { allPages.forEach { $0.save() } }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         guard started else { return }
         rescan()
     }
 
-    private func argument(_ flag: String) -> String? {
+    func argument(_ flag: String) -> String? {
         let args = CommandLine.arguments
         guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
         return args[i + 1]
     }
 
-    private func locateVault() -> URL? {
+    func locateVault() -> URL? {
         let fm = FileManager.default
         if let path = argument("--vault") { return URL(fileURLWithPath: path) }
         if let saved = UserDefaults.standard.string(forKey: "vault"), fm.fileExists(atPath: saved + "/.obsidian") {
@@ -1425,14 +1446,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
 
     // MARK: Window
 
-    private func buildWindow() {
+    func buildWindow() {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 800),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "Outliner"
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .unifiedTitleAndToolbar], backing: .buffered, defer: false)
+        window.title = "Lapa"
         window.center()
-        window.setFrameAutosaveName("OutlinerMain")
+        window.setFrameAutosaveName("LapaMain")
 
-        let split = NSSplitView(frame: window.contentView!.bounds)
+        split = NSSplitView(frame: window.contentView!.bounds)
         split.isVertical = true
         split.dividerStyle = .thin
         split.autoresizingMask = [.width, .height]
@@ -1463,8 +1484,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
 
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = true
-        scroll.backgroundColor = .textBackgroundColor
+        scroll.backgroundColor = Theme.background
         scroll.documentView = doc
+        sideScroll.hasVerticalScroller = true
+        sideScroll.drawsBackground = true
+        sideScroll.backgroundColor = Theme.background
+        sideScroll.documentView = sideDoc
+        sideScroll.isHidden = true
+        sideClose.bezelStyle = .rounded
+        sideClose.controlSize = .small
+        sideClose.target = self
+        sideClose.action = #selector(closeSide)
+        sideClose.sizeToFit()
+        sideDoc.addSubview(sideClose)
+        sideScroll.contentView.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(viewResized), name: NSView.frameDidChangeNotification,
+                                               object: sideScroll.contentView)
         for (button, action) in [(olderButton, #selector(loadOlder)), (todayButton, #selector(startToday))] {
             button.bezelStyle = .rounded
             button.target = self
@@ -1478,7 +1513,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
                                                object: scroll.contentView)
         split.addArrangedSubview(side)
         split.addArrangedSubview(scroll)
+        split.addArrangedSubview(sideScroll)
         split.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
+        split.setHoldingPriority(NSLayoutConstraint.Priority(260), forSubviewAt: 2)     // the side panel keeps its width before the note does
+        sideScroll.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
         side.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
         side.widthAnchor.constraint(lessThanOrEqualToConstant: 420).isActive = true
         let preferred = side.widthAnchor.constraint(equalToConstant: 260)
@@ -1486,12 +1524,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         preferred.isActive = true
         scroll.widthAnchor.constraint(greaterThanOrEqualToConstant: 320).isActive = true
         window.contentView!.addSubview(split)
+        buildToolbar()
         window.makeKeyAndOrderFront(nil)
         split.setPosition(260, ofDividerAt: 0)
         side.resizeSubviews(withOldSize: side.bounds.size)
     }
 
-    private func buildMenu() {
+    func buildMenu() {
         let main = NSMenu()
         func menu(_ title: String, _ items: [(String, Selector, String, NSEvent.ModifierFlags)]) {
             let item = NSMenuItem()
@@ -1503,8 +1542,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
             item.submenu = sub
             main.addItem(item)
         }
-        menu("Outliner", [("Hide Outliner", #selector(NSApplication.hide(_:)), "h", .command),
-                          ("Quit Outliner", #selector(NSApplication.terminate(_:)), "q", .command)])
+        menu("Lapa", [("Settings…", #selector(openSettings), ",", [.command, .option]),
+                      ("Hide Lapa", #selector(NSApplication.hide(_:)), "h", .command),
+                          ("Quit Lapa", #selector(NSApplication.terminate(_:)), "q", .command)])
         menu("Edit", [("Undo", Selector(("undo:")), "z", .command),
                       ("Redo", Selector(("redo:")), "z", [.command, .shift]),
                       ("Cut", #selector(NSText.cut(_:)), "x", .command),
@@ -1520,8 +1560,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
                        ("Expand", #selector(OutlineTextView.expandBlock(_:)), arrow(NSRightArrowFunctionKey), [.command, .option]),
                        ("Move Up", #selector(OutlineTextView.moveBlockUp(_:)), arrow(NSUpArrowFunctionKey), [.command, .control]),
                        ("Move Down", #selector(OutlineTextView.moveBlockDown(_:)), arrow(NSDownArrowFunctionKey), [.command, .control])])
-        menu("File", [("New Note…", #selector(newNoteCommand), "n", .command)])
-        menu("Go", [("Journals", #selector(openJournal), "j", .command),
+        menu("File", [("New Note…", #selector(newNoteCommand), "n", .command),
+                      ("Quick Capture…", #selector(showCapture(_:)), "n", [.command, .option]),
+                      ("Attach File…", #selector(attachCommand), "", [])])
+        menu("View", [("Bigger Text", #selector(biggerText), "=", .command),
+                      ("Smaller Text", #selector(smallerText), "-", .command),
+                      ("Collapse All", #selector(collapseAll), "", []),
+                      ("Expand All", #selector(expandAll), "", []),
+                      ("Show or Hide Properties", #selector(toggleProps), "", []),
+                      ("Side Panel", #selector(toggleSide), "s", [.command, .option]),
+                      ("Pin or Unpin This Note", #selector(togglePin), "", [])])
+        menu("Go", [("Today", #selector(openToday), "j", [.command, .shift]),
+                    ("Random Note", #selector(openRandom), "", []),
+                    ("Open in Obsidian", #selector(openInObsidian), "", []),
+                    ("Journals", #selector(openJournal), "j", .command),
                     ("Tasks", #selector(openTasks), "t", .command),
                     ("Agenda", #selector(openAgenda), "d", .command),
                     ("Search Notes", #selector(focusSearch), "o", .command),
@@ -1530,9 +1582,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         NSApp.mainMenu = main
     }
 
-    @objc private func viewResized() { relayout() }
+    @objc func viewResized() { relayout() }
 
     func relayout() {
+        layoutSide()
         let w = scroll.contentSize.width
         if let tv: NSView = tagView ?? specialView {
             let size = scroll.contentSize
@@ -1563,7 +1616,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
     @objc func openAgenda() { open("agenda:") }
 
     /// Full-pane views that are not notes: tasks, agenda.
-    private func showSpecial(_ key: String, title: String, record: Bool, make: () -> NSView) {
+    func showSpecial(_ key: String, title: String, record: Bool, make: () -> NSView) {
         if record && current != key { history.append(current); future = [] }
         current = key
         pages.forEach { $0.save(); $0.removeFromSuperview() }
@@ -1582,7 +1635,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         doc.scroll(.zero)
     }
 
-    private func showTag(_ tag: String, record: Bool) {
+    func showTag(_ tag: String, record: Bool) {
         let key = "tag:" + tag
         if record && current != key { history.append(current); future = [] }
         current = key
@@ -1610,8 +1663,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
     /// Creates the note that turns a tag into a supertag. Only runs when the button is clicked.
     func createDefinition(for tag: String) {
         let fm = FileManager.default
-        let resources = vault.root.appendingPathComponent("2. Resources")
-        let folder = (fm.fileExists(atPath: resources.path) ? resources : vault.root).appendingPathComponent("Supertags")
+        let folder = vault.root.appendingPathComponent(Settings.shared.folder("supertagFolder").path ?? "Supertags")
         let url = folder.appendingPathComponent("Supertag - \(tag.replacingOccurrences(of: "/", with: "-")).md")
         do {
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -1626,13 +1678,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         open(url.deletingPathExtension().lastPathComponent)
     }
 
-    private func show(_ notes: [Note], journal: Bool) {
+    func show(_ notes: [Note], journal: Bool) {
         tagView?.removeFromSuperview()
         tagView = nil
         specialView?.removeFromSuperview()
         specialView = nil
         olderButton.isHidden = !journal || vault.dailyNotes(limit: journalLimit + 1).count <= journalLimit
-        todayButton.isHidden = !journal || vault.dailyTemplate == nil || vault.byName[AppController.today()] != nil
+        todayButton.isHidden = !journal || vault.dailyFolder == nil || vault.byName[AppController.today()] != nil
         pages.forEach { $0.save(); $0.removeFromSuperview() }
         pages = notes.map { PageView(note: $0, app: self, journal: journal) }
         if journal { pages.first?.showsOnThisDay = true }
@@ -1644,9 +1696,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
 
     // MARK: Navigation
 
-    func open(_ target: String) { open(target, record: true) }
+    func open(_ target: String) {
+        // Shift+click on a link opens it in the side panel.
+        if let e = NSApp.currentEvent, e.type == .leftMouseDown || e.type == .leftMouseUp, e.modifierFlags.contains(.shift),
+           vault.byName[linkTarget(target).lowercased()] != nil, !target.contains(":") {
+            openSide(linkTarget(target))
+            return
+        }
+        open(target, record: true)
+    }
 
-    private func open(_ target: String, record: Bool) {
+    func open(_ target: String, record: Bool) {
         if target.hasPrefix("http://") || target.hasPrefix("https://") {
             if let url = URL(string: target) { NSWorkspace.shared.open(url) }
             return
@@ -1669,6 +1729,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         }
         if record && current != note.name { history.append(current); future = [] }
         current = note.name
+        if CommandLine.arguments.firstIndex(of: "--vault") == nil { Settings.shared.set("lastNote", note.name) }
         window.title = note.name
         window.subtitle = ""
         show([note], journal: false)
@@ -1676,7 +1737,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
 
     @objc func openJournal() { showJournal(record: true) }
 
-    private func showJournal(record: Bool) {
+    func showJournal(record: Bool) {
         if record && !current.isEmpty { history.append(current); future = [] }
         current = ""
         window.title = "Journals"
@@ -1691,58 +1752,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         return f.string(from: Date())
     }
 
-    @objc private func loadOlder() {
+    @objc func loadOlder() {
         let position = scroll.contentView.bounds.origin
         journalLimit += 10
         showJournal(record: false)
         doc.scroll(position)
     }
 
-    /// Creates a daily note as an exact copy of the vault's daily template. Never overwrites one.
-    private func createDaily(_ day: String) -> Bool {
-        guard let template = vault.dailyTemplate, let folder = vault.dailyFolder else { return false }
+    /// Creates a daily note as an exact copy of the daily template, or empty when there is none. Never overwrites one.
+    func createDaily(_ day: String) -> Bool {
+        guard let folder = vault.dailyFolder else { return false }
         let url = folder.appendingPathComponent(day + ".md")
         do {
-            if !FileManager.default.fileExists(atPath: url.path) { try FileManager.default.copyItem(at: template, to: url) }
-        } catch {
-            NSAlert(error: error).runModal()
-            return false
-        }
-        rescan()
-        return true
-    }
-
-    @objc private func startToday() {
-        if createDaily(AppController.today()) { showJournal(record: false) }
-    }
-
-    /// Opens the journal for a day picked in the calendar, offering to create it from the template.
-    func openDay(_ day: String) {
-        if vault.byName[day.lowercased()] != nil { open(day); return }
-        guard vault.dailyTemplate != nil else { NSSound.beep(); return }
-        let alert = NSAlert()
-        alert.messageText = "No daily note for \(friendlyDay(day))"
-        alert.informativeText = "Create it from your daily template?"
-        alert.addButton(withTitle: "Create")
-        alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn, createDaily(day) { open(day) }
-    }
-
-    private var notesFolder: (name: String, url: URL) {
-        let home = roots.first { $0.note == nil && $0.name.lowercased().hasSuffix("notes")
-            && !$0.name.lowercased().contains("daily") && !$0.name.lowercased().contains("meeting") }
-        return home.map { ($0.name, vault.root.appendingPathComponent($0.path)) } ?? ("the vault root", vault.root)
-    }
-
-    /// Writes a new note, from a template or the blank default. Never overwrites an existing file.
-    func createNote(name: String, template: Note?) -> Bool {
-        let clean = name.trimmingCharacters(in: .whitespaces)
-        guard !clean.isEmpty, clean.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:")) == nil else { NSSound.beep(); return false }
-        if vault.byName[clean.lowercased()] != nil { return true }
-        let url = notesFolder.url.appendingPathComponent(clean + ".md")
-        do {
             if !FileManager.default.fileExists(atPath: url.path) {
-                try Data(vault.newNoteText(name: clean, template: template).utf8).write(to: url, options: .atomic)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                if let template = vault.dailyTemplate { try FileManager.default.copyItem(at: template, to: url) }
+                else { try Data("- ".utf8).write(to: url, options: .atomic) }
             }
         } catch {
             NSAlert(error: error).runModal()
@@ -1752,18 +1777,79 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         return true
     }
 
-    @objc private func newNoteCommand() { offerCreate("") }
+    @objc func startToday() {
+        if createDaily(AppController.today()) { showJournal(record: false) }
+    }
+
+    /// Opens the journal for a day picked in the calendar, offering to create it from the template.
+    func openDay(_ day: String) {
+        if vault.byName[day.lowercased()] != nil { open(day); return }
+        guard vault.dailyFolder != nil else { NSSound.beep(); return }
+        let alert = NSAlert()
+        alert.messageText = "No daily note for \(friendlyDay(day))"
+        alert.informativeText = vault.dailyTemplate == nil ? "Create it?" : "Create it from your daily template?"
+        alert.addButton(withTitle: "Create")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn, createDaily(day) { open(day) }
+    }
+
+    /// Where a new note is filed: the template's own folder if it has one, else the new notes folder.
+    func destination(template: Note?) -> (name: String, url: URL) {
+        let path = Settings.shared.folder(forTemplate: template?.name).path
+        return (path.isEmpty ? "the vault root" : path, path.isEmpty ? vault.root : vault.root.appendingPathComponent(path))
+    }
+
+    /// Writes a new note, from a template or the blank default. Never overwrites an existing file.
+    func createNote(name: String, template: Note?) -> Bool {
+        let clean = name.trimmingCharacters(in: .whitespaces)
+        guard !clean.isEmpty, clean.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:")) == nil else { NSSound.beep(); return false }
+        if vault.byName[clean.lowercased()] != nil { return true }
+        let folder = destination(template: template).url
+        let url = folder.appendingPathComponent(clean + ".md")
+        do {
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try Data(vault.newNoteText(name: clean, template: template).utf8).write(to: url, options: .atomic)
+                linkFromToday(clean)
+            }
+        } catch {
+            NSAlert(error: error).runModal()
+            return false
+        }
+        rescan()
+        return true
+    }
+
+    /// Adds "- [[name]]" under the "Todays notes" heading of today's daily note, when that note and heading exist.
+    func linkFromToday(_ name: String) {
+        guard Settings.shared.isOn("linkDaily"), let today = vault.byName[AppController.today()], today.name != name else { return }
+        allPages.filter { $0.note === today }.forEach { $0.save() }
+        guard let text = try? String(contentsOf: today.url, encoding: .utf8), !text.contains("[[\(name)]]"),
+              let changed = insertUnderHeading(text, headings: ["Todays notes", "Today's notes"], line: "- [[\(name)]]", appendIfMissing: false) else { return }
+        try? Data(changed.utf8).write(to: today.url, options: .atomic)
+    }
+
+    @objc func newNoteCommand() { offerCreate("") }
 
     /// The New Note dialog: also shown when a link points at a note that does not exist yet.
-    private func offerCreate(_ name: String) {
+    func offerCreate(_ name: String, template preselected: Note? = nil) {
         let templates = vault.templates.sorted { $0.name < $1.name }
         let alert = NSAlert()
         alert.messageText = name.isEmpty ? "New note" : "Create “\(name)”?"
-        alert.informativeText = "It will be created in “\(notesFolder.name)”."
-        let field = NSTextField(string: name)
+        let start = name.isEmpty && Settings.shared.isOn("datePrefix") ? AppController.today() + " " : name
+        let field = NSTextField(string: start)
         field.placeholderString = "Note name"
         let popup = NSPopUpButton()
-        popup.addItems(withTitles: ["Blank note (Date, Category, Related)"] + templates.map { $0.name })
+        popup.addItems(withTitles: ["Blank note"] + templates.map { $0.name })
+        if let p = preselected, let i = templates.firstIndex(where: { $0 === p }) { popup.selectItem(at: i + 1) }
+        func chosen() -> Note? { popup.indexOfSelectedItem > 0 ? templates[popup.indexOfSelectedItem - 1] : nil }
+        let refresh = ClosureTarget { [weak self] in
+            guard let self = self else { return }
+            alert.informativeText = "It will be created in “\(self.destination(template: chosen()).name)”."
+        }
+        popup.target = refresh
+        popup.action = #selector(ClosureTarget.fire)
+        refresh.fire()
         let stack = NSStackView(views: [field, popup])
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -1771,31 +1857,32 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         stack.frame = NSRect(x: 0, y: 0, width: 320, height: 62)
         field.widthAnchor.constraint(equalToConstant: 320).isActive = true
         popup.widthAnchor.constraint(equalToConstant: 320).isActive = true
+        popup.isHidden = templates.isEmpty
         alert.accessoryView = stack
         alert.window.initialFirstResponder = field
         alert.addButton(withTitle: "Create")
         alert.addButton(withTitle: "Cancel")
+        DispatchQueue.main.async { field.currentEditor()?.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0) }
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let chosen = popup.indexOfSelectedItem > 0 ? templates[popup.indexOfSelectedItem - 1] : nil
         let final = field.stringValue.trimmingCharacters(in: .whitespaces)
-        if createNote(name: final, template: chosen) { open(final) }
+        if createNote(name: final, template: chosen()) { open(final, record: true) }
     }
 
-    @objc private func goBack() {
+    @objc func goBack() {
         guard let previous = history.popLast() else { return }
         future.append(current)
         open(previous, record: false)
     }
 
-    @objc private func goForward() {
+    @objc func goForward() {
         guard let next = future.popLast() else { return }
         history.append(current)
         open(next, record: false)
     }
 
-    @objc private func focusSearch() { window.makeFirstResponder(search) }
+    @objc func focusSearch() { window.makeFirstResponder(search) }
 
-    private func rescan() {
+    func rescan() {
         var expanded = Set<String>()
         for row in 0..<outline.numberOfRows {
             if let n = outline.item(atRow: row) as? Node, outline.isItemExpanded(n) { expanded.insert(n.path) }
@@ -1809,12 +1896,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
             }
         }
         if results == nil { restore(roots) }
+        if results == nil && !pinnedNode.children.isEmpty { outline.expandItem(pinnedNode) }
+        refreshToolbar()
         reindex()
     }
 
-    private func reindex() {
+    func reindex() {
         vault.buildBacklinks { [weak self] in
-            self?.pages.forEach { $0.loadReferences(); $0.text.refreshRefs() }
+            self?.allPages.forEach { $0.loadReferences(); $0.text.refreshRefs() }
             self?.tagView?.reload()
             (self?.specialView as? Reloadable)?.reload()
             self?.relayout()
@@ -1835,7 +1924,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         }
     }
 
-    private func blockLink(_ hit: LineHit) -> String? {
+    func blockLink(_ hit: LineHit) -> String? {
         var id: String?
         if let page = pages.first(where: { $0.note === hit.note }) {
             id = page.text.ensureBlockId(lineReading: hit.raw)      // open here: edit it in the editor
@@ -1852,14 +1941,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
 
     /// Writes a field on a block (used by the board when a card changes column).
     func setField(_ item: TagInstance, key: String, value: String) {
-        pages.forEach { $0.save() }
+        allPages.forEach { $0.save() }
         guard let text = try? String(contentsOf: item.note.url, encoding: .utf8),
               let changed = setBlockField(in: text, raw: item.raw, key: key, value: value), changed != text else { NSSound.beep(); return }
         do { try Data(changed.utf8).write(to: item.note.url, options: .atomic) } catch { NSAlert(error: error).runModal(); return }
         reindex()
     }
 
-    private func showReferences(_ key: String) {
+    func showReferences(_ key: String) {
         let parts = key.components(separatedBy: "#^")
         guard parts.count == 2, let sources = vault.blockRefs[Vault.blockKey(parts[0], parts[1])], !sources.isEmpty else { return }
         let menu = NSMenu(title: "References")
@@ -1872,13 +1961,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         menu.popUp(positioning: nil, at: window.mouseLocationOutsideOfEventStream, in: window.contentView)
     }
 
-    @objc private func openFromMenu(_ sender: NSMenuItem) {
+    @objc func openFromMenu(_ sender: NSMenuItem) {
         if let name = sender.representedObject as? String { open(name) }
     }
 
     // MARK: Sidebar
 
-    private var top: [Node] { results ?? ([journalNode, tasksNode, agendaNode] + roots) }
+    var top: [Node] {
+        if let r = results { return r }
+        pinnedNode.children = Settings.shared.pinned.compactMap { vault.byName[$0.lowercased()] }.map { Node(name: $0.name, path: "pinned:" + $0.name, note: $0) }
+        return (vault.dailyFolder == nil ? [] : [journalNode]) + [tasksNode, agendaNode] + (pinnedNode.children.isEmpty ? [] : [pinnedNode]) + roots
+    }
 
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
         (item as? Node)?.children.count ?? top.count
@@ -1926,7 +2019,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         return cell
     }
 
-    @objc private func rowClicked() {
+    @objc func rowClicked() {
         guard outline.clickedRow >= 0, let n = outline.item(atRow: outline.clickedRow) as? Node else { return }
         if n.isJournal {
             openJournal()
@@ -1971,7 +2064,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
     }
 
     /// Types a slash command and a `((` block search through the suggestion list.
-    private func commandTest() {
+    func commandTest() {
         guard let t = pages.first?.text else { return }
         let popup = CompletionPopup.shared
         func pressReturn() {
@@ -2003,7 +2096,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
     }
 
     /// Collapses one block, zooms into another and types there, to check the file stays intact.
-    private func structureTest() {
+    func structureTest() {
         guard let page = pages.first else { return }
         let t = page.text
         func find(_ needle: String) -> Int { (t.string as NSString).range(of: needle).location }
@@ -2025,7 +2118,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
     }
 
     /// Types a link and a tag through the suggestion list, the way the keyboard would.
-    private func completeTest() {
+    func completeTest() {
         guard let t = pages.first?.text else { return }
         let popup = CompletionPopup.shared
         func pressReturn() {
@@ -2052,7 +2145,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
     }
 
     /// Tags a block the way typing would and fills in the supertag's fields.
-    private func tagTest() {
+    func tagTest() {
         guard let t = pages.first?.text else { return }
         let target = (t.string as NSString).range(of: "last block")
         guard target.location != NSNotFound else { return }
@@ -2069,7 +2162,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
     }
 
     /// Drives the real editor the way typing would, for automated checks on a scratch vault.
-    private func editTest() {
+    func editTest() {
         guard let page = pages.first else { return }
         let t = page.text
         let s = t.string as NSString
@@ -2090,15 +2183,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         page.save()
     }
 
-    private func snapshot(to path: String) {
+    func snapshot(to path: String) {
         relayout()
         if CommandLine.arguments.contains("--debug") {
             print("pages", pages.count, "doc", doc.frame, "scroll", scroll.frame, "content", scroll.contentSize)
             pages.forEach { print(" page", $0.note.name, $0.frame, "text", $0.text.frame, ($0.text.string as NSString).length) }
         }
-        guard let view = window.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
+        let shown = (settingsWindow?.window.isVisible == true) ? settingsWindow!.window : window!
+        var target: NSView? = shown.contentView?.superview ?? shown.contentView
+        if let p = popover, p.isShown { target = p.contentViewController?.view }
+        guard let view = target, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
         view.cacheDisplay(in: view.bounds, to: rep)
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        if let hold = argument("--hold").flatMap(Double.init) {     // stay open so the real window can be looked at
+            print("window", window.windowNumber)
+            fflush(stdout)
+            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { exit(0) }
+            return
+        }
         exit(0)
     }
 }
