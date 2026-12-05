@@ -1,0 +1,56 @@
+# Builds Lapa on one of GitHub's Macs.
+# - Pushing a version tag (v0.2, v0.1.1 …) builds the app, zips it and publishes it as a release.
+# - "Run workflow" on the Actions page only builds and keeps the zip with the run, to try the build.
+name: Release build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the version
+        run: |
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "The tag is $GITHUB_REF_NAME but Info.plist says version $VERSION. Change one so they match."
+            exit 1
+          fi
+
+      - name: Build
+        run: ./build.sh
+
+      - name: Self-test
+        run: Lapa.app/Contents/MacOS/Lapa --selftest
+
+      - name: Zip
+        run: |
+          codesign --verify --deep --strict Lapa.app
+          ditto -c -k --keepParent --norsrc --noextattr Lapa.app "Lapa-$VERSION.zip"
+          shasum -a 256 "Lapa-$VERSION.zip"
+
+      - name: Keep the zip with this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lapa-${{ env.VERSION }}
+          path: Lapa-${{ env.VERSION }}.zip
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "Lapa-$VERSION.zip" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "Lapa-$VERSION.zip" --title "Lapa $VERSION" --prerelease --notes-from-tag
+          fi
