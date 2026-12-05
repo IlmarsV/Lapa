@@ -6,27 +6,15 @@ It combines Obsidian's file format (folders, YAML frontmatter as page properties
 
 ## Screenshots
 
-All taken with the made-up notes in `demo-vault`.
-
-A note, with the sidebar and the toolbar:
-
-![A note open in Lapa, with the sidebar on the left and the toolbar on top](docs/screenshots/note.png)
+Taken with the made-up notes in `demo-vault`.
 
 A daily note, with the meeting note created that day open beside it in the side panel. New notes are linked from the day they were made, under "Todays notes":
 
 ![A daily note with a meeting note in the side panel](docs/screenshots/side-panel.png)
 
-A daily note in the journal, with block properties, tasks and a block reference:
+### Customise folder selection according to your set-up
 
-![A daily note](docs/screenshots/journal.png)
-
-A tag shown as a board, grouped by a block property:
-
-![The #feature tag as a board with Backlog, In progress and Shipped columns](docs/screenshots/board.png)
-
-### Your folders, not mine
-
-Lapa does not assume any folder names. Settings, Folders shows where it found each folder: "From Obsidian" is read from the vault's own settings, "Found by name" is a guess, and every one has a Choose button. A folder that is not set switches off the feature that needs it.
+Lapa does not assume any folder names. In Settings, Folders, each folder is either read from Obsidian's own settings ("From Obsidian"), guessed from its name ("Found by name"), or picked by you with Choose. A folder that is not set switches off the feature that needs it.
 
 ![The Folders tab of Settings](docs/screenshots/settings-folders.png)
 
