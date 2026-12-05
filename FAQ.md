@@ -288,7 +288,7 @@ Never test on the real vault. This makes a small fake vault inside the project t
 
 ### Is it on GitHub?
 
-Not yet. The project is a git repository on this Mac with its history saved. Pushing it to a private GitHub repository is waiting on you installing and signing in to the `gh` tool.
+Yes. The source code and its history are at https://github.com/IlmarsV/Lapa.
 
 ## Limits
 
