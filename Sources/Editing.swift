@@ -154,7 +154,7 @@ func indentEdit(_ s: NSString, sel: NSRange, dir: Int, unit: String) -> Edit? {
 /// Enter inside a list item: start the next block.
 func enterEdit(_ s: NSString, sel: NSRange, unit: String) -> Edit? {
     let li = lineInfo(s, sel.location)
-    if !li.isItem { return enterOnPropertyLine(s, sel: sel, li: li) }
+    if !li.isItem { return enterOnQuoteLine(s, sel: sel, li: li) ?? enterOnPropertyLine(s, sel: sel, li: li) }
     let contentEnd = NSMaxRange(li.content)
     guard NSMaxRange(sel) <= contentEnd else { return nil }
 
@@ -265,6 +265,40 @@ func moveEdit(_ s: NSString, sel: NSRange, dir: Int) -> Edit? {
 
 /// Enter at the end of a `key:: value` line under a block: go to the next property,
 /// or start the next block once the last one is filled in.
+/// Enter on a `>` line keeps the quote or callout going. From the end of a callout's title it steps into
+/// the empty body line under it, and on an empty quote line it leaves the block.
+func enterOnQuoteLine(_ s: NSString, sel: NSRange, li: LineInfo) -> Edit? {
+    let line = s.substring(with: li.content) as NSString
+    let local = NSRange(location: 0, length: line.length)
+    guard let mark = RX.quoteMark.firstMatch(in: line as String, range: local) else { return nil }
+    let contentEnd = NSMaxRange(li.content)
+    guard NSMaxRange(sel) <= contentEnd else { return nil }
+    let markEnd = li.content.location + NSMaxRange(mark.range(at: 1))
+    func isEmptyQuote(_ text: NSString) -> Bool {
+        guard let m = RX.quoteMark.firstMatch(in: text as String, range: NSRange(location: 0, length: text.length)) else { return false }
+        return text.substring(from: NSMaxRange(m.range)).trimmingCharacters(in: .whitespaces).isEmpty
+    }
+    var start = max(sel.location, markEnd)
+    if let title = RX.callout.firstMatch(in: line as String, range: local) {
+        start = max(start, li.content.location + title.range(at: 2).location)     // never split inside `[!type]`
+        let nextStart = NSMaxRange(li.range)
+        if sel.length == 0, sel.location == contentEnd, nextStart < s.length, li.range.length > li.content.length {
+            let next = lineInfo(s, nextStart)
+            if isEmptyQuote(s.substring(with: next.content) as NSString) {
+                return Edit(range: NSRange(location: sel.location, length: 0), text: "",
+                            select: NSRange(location: NSMaxRange(next.content), length: 0))
+            }
+        }
+    } else if sel.length == 0, isEmptyQuote(line) {
+        return Edit(range: li.content, text: li.lead, select: NSRange(location: li.content.location + (li.lead as NSString).length, length: 0))
+    }
+    let restFrom = max(NSMaxRange(sel), start)
+    let prefix = li.lead + "> "
+    let text = "\n" + prefix + s.substring(with: NSRange(location: restFrom, length: contentEnd - restFrom))
+    return Edit(range: NSRange(location: start, length: contentEnd - start), text: text,
+                select: NSRange(location: start + 1 + (prefix as NSString).length, length: 0))
+}
+
 func enterOnPropertyLine(_ s: NSString, sel: NSRange, li: LineInfo) -> Edit? {
     guard !li.isBlank, li.width > 0, sel.length == 0, sel.location == NSMaxRange(li.content) else { return nil }
     var p = li.range.location
@@ -955,6 +989,14 @@ func runSelfTest() -> Bool {
     check("outdent", tab("- a\n\t- b\n\t\t- c\n- d", 6, -1), "- a\n- b\n\t- c\n- d")
     check("outdent spaces", applyEdit("- a\n  - b", indentEdit("- a\n  - b" as NSString, sel: NSRange(location: 8, length: 0), dir: -1, unit: "  ")), "- a\n- b")
     check("paragraph is left alone", enter("plain text", 5), "plain text")
+    check("callout title steps into its body", enter("> [!note] T\n> ", 11), "> [!note] T\n> ")
+    check("callout title caret lands in body", String(enterEdit("> [!note] T\n> " as NSString, sel: NSRange(location: 11, length: 0), unit: "\t")?.select.location ?? -1), "14")
+    check("callout title without body gets one", enter("> [!note] T", 11), "> [!note] T\n> ")
+    check("callout title is not split inside its type", enter("> [!note] T", 4), "> [!note] \n> T")
+    check("quote continues", enter("> a\n> b", 7), "> a\n> b\n> ")
+    check("quote splits", enter("> hello", 4), "> he\n> llo")
+    check("empty quote line leaves the block", enter("> a\n> ", 6), "> a\n")
+    check("indented quote keeps its indent", enter("\t> a", 4), "\t> a\n\t> ")
     check("enter after last property starts a block", enter("- a\n  k:: v", 11), "- a\n  k:: v\n- ")
     check("enter between properties adds nothing", enter("- a\n  k:: v\n  j:: w", 11), "- a\n  k:: v\n  j:: w")
 

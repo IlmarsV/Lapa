@@ -1774,6 +1774,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         if CommandLine.arguments.contains("--command-test") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.commandTest() }
         }
+        if CommandLine.arguments.contains("--callout-test") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.calloutTest() }
+        }
         if CommandLine.arguments.contains("--structure-test") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.structureTest() }
         }
@@ -2746,6 +2749,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
     }
 
     /// Types a slash command and a `((` block search through the suggestion list.
+    /// Makes a callout the way a person does: `/callout`, a title, Return, two body lines, then Return twice to leave it.
+    func calloutTest() {
+        guard let t = pages.first?.text else { return }
+        let popup = CompletionPopup.shared
+        t.setSelectedRange(NSRange(location: (t.string as NSString).length, length: 0))
+        t.insertText("\n\n/call", replacementRange: t.selectedRange())
+        print("slash:", popup.isVisible(for: t) ? popup.items.map { $0.title } : ["(popup closed)"])
+        if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                    context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) {
+            t.keyDown(with: e)
+        }
+        t.insertText("Heads up", replacementRange: t.selectedRange())
+        t.insertNewline(nil)
+        t.insertText("first body line", replacementRange: t.selectedRange())
+        t.insertNewline(nil)
+        t.insertText("second body line", replacementRange: t.selectedRange())
+        t.insertNewline(nil)
+        t.insertNewline(nil)
+        t.insertText("after the callout", replacementRange: t.selectedRange())
+        pages.first?.save()
+    }
+
     func commandTest() {
         guard let t = pages.first?.text else { return }
         let popup = CompletionPopup.shared
