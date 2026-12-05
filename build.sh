@@ -16,6 +16,8 @@ done
 swiftc -O -swift-version 5 -sdk "$SDK" -target arm64-apple-macos13.0 \
     -module-name Lapa -o "$NEW/Contents/MacOS/Lapa" Sources/*.swift
 cp Info.plist "$NEW/Contents/Info.plist"
+mkdir -p "$NEW/Contents/Resources"
+cp Lapa.icns "$NEW/Contents/Resources/Lapa.icns"
 codesign --force --sign - "$NEW" >/dev/null 2>&1 || true
 rm -rf "$APP"
 mv "$NEW" "$APP"

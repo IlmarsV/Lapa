@@ -6,6 +6,7 @@
     <key>CFBundleDisplayName</key><string>Lapa</string>
     <key>CFBundleIdentifier</key><string>local.lapa</string>
     <key>CFBundleExecutable</key><string>Lapa</string>
+    <key>CFBundleIconFile</key><string>Lapa</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.1</string>
     <key>CFBundleVersion</key><string>1</string>
