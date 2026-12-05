@@ -4,6 +4,36 @@ Lapa (Latvian for both "leaf" and "page") is a native macOS outliner that edits 
 
 It combines Obsidian's file format (folders, YAML frontmatter as page properties, wikilinks) with Logseq's way of working (outline-first editing, block references, block properties, tags).
 
+## Screenshots
+
+All taken with the made-up notes in `demo-vault`.
+
+A note, with the sidebar and the toolbar:
+
+![A note open in Lapa, with the sidebar on the left and the toolbar on top](docs/screenshots/note.png)
+
+A second note open in the side panel:
+
+![Two notes side by side](docs/screenshots/side-panel.png)
+
+A daily note in the journal, with block properties, tasks and a block reference:
+
+![A daily note](docs/screenshots/journal.png)
+
+A tag shown as a board, grouped by a block property:
+
+![The #feature tag as a board with Backlog, In progress and Shipped columns](docs/screenshots/board.png)
+
+### Your folders, not mine
+
+Lapa does not assume any folder names. Settings, Folders shows where it found each folder: "From Obsidian" is read from the vault's own settings, "Found by name" is a guess, and every one has a Choose button. A folder that is not set switches off the feature that needs it.
+
+![The Folders tab of Settings](docs/screenshots/settings-folders.png)
+
+Font, size, width, theme and colours are in Settings, Appearance:
+
+![The Appearance tab of Settings](docs/screenshots/settings-appearance.png)
+
 ## Build
 
 Needs only the Swift command line tools. No Xcode.
