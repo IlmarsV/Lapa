@@ -258,34 +258,6 @@ It was told once and remembers. To point it at a different vault, open Settings,
 
 Lapa is Latvian for both "leaf" and "page". The app was called Outliner while it was being built.
 
-### How do I change something in the app?
-
-The code is five files in `~/Developer/Lapa/Sources`:
-
-| File | What is in it |
-|---|---|
-| `Editing.swift` | The typing rules: what Enter, Tab and moving a block do |
-| `Views.swift` | The editor: how text looks, hiding symbols, collapse, zoom, pick-lists |
-| `main.swift` | Reading the vault, journal, tasks, agenda, tag pages, menus |
-| `Settings.swift` | The Settings window and what is read from Obsidian |
-| `Toolbar.swift` | The toolbar buttons and what each one does |
-
-After a change, rebuild:
-
-```bash
-~/Developer/Lapa/build.sh
-```
-
-If the build fails, your working app is left alone. You do not need Xcode. The easiest route is to open the folder in Claude Code and ask for the change; `CLAUDE.md` in the project tells it the rules.
-
-### How do I try changes without risking my notes?
-
-Never test on the real vault. This makes a small fake vault inside the project to play with:
-
-```bash
-~/Developer/Lapa/scripts/make-test-vault.sh
-```
-
 ### Is it on GitHub?
 
 Yes. The source code and its history are at https://github.com/IlmarsV/Lapa.

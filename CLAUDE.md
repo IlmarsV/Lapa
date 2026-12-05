@@ -1,6 +1,6 @@
 # Lapa
 
-Native macOS outliner (Swift, AppKit, TextKit 1) that edits an Obsidian vault in place. Read `README.md` first for the feature list, file format and test flags.
+Native macOS outliner (Swift, AppKit, TextKit 1) that edits an Obsidian vault in place. Read `README.md` first for the feature list and file format. The test flags and the source layout are in `DEVELOPMENT.md`, which is kept on the build Mac and not in git.
 
 ## Rules
 

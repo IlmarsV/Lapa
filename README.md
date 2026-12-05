@@ -74,36 +74,8 @@ Everything else is plain Obsidian markdown. Text you do not touch is never rewri
 
 ## Views
 
-- **Journal:** the daily notes in one scroll, with "On this day" from past years under the newest. It starts closed; click its arrow to open it (`--on-this-day` opens it for a snapshot).
+- **Journal:** the daily notes in one scroll, with "On this day" from past years under the newest. It starts closed; click its arrow to open it.
 - **Tasks:** open tasks and the idea, question and reminder markers across the vault. Tick the box beside an open task to finish it in its note (or beside a done one to reopen it).
 - **Agenda:** dated blocks in date order, with a calendar to open any day's journal.
 - **Base:** an Obsidian `.base` file, listed in the sidebar with a "base" mark, opens as a table with a tab per view: filters, formulas, columns, sorting, grouping and summaries are read from the file. Cards, kanban, list and feed views are shown as tables. Read-only; double-click a row to open the note. `![[Name.base#View]]` in a note lists that view's notes under the line.
 - **Tag page:** the blocks carrying a tag plus the lines linking to a page of the same name, grouped by note and collapsible; when the blocks have fields, also a table and a board grouped by a field. Dragging a card to another column rewrites that field in the note.
-
-## Trying changes safely
-
-Never test against a real vault. Make a throwaway one and drive the app from the command line:
-
-```bash
-./scripts/make-test-vault.sh
-B=Lapa.app/Contents/MacOS/Lapa
-$B --selftest                                             # pure editing rules
-$B --vault test-vault --open "Test note" --snapshot page.png
-$B --vault test-vault --open "tasks:" --snapshot tasks.png
-$B --vault test-vault --open "Deals.base#Closed" --snapshot base.png   # a base, at one of its views
-```
-
-More flags for the newer parts: `--settings 0..3` opens a Settings tab (the snapshot is then of that window), `--set key=value` overrides a setting for one run without saving it (`--set theme=dark --set font="Avenir Next"`), `--rename-test "Old=New"` renames a note and `--rename-test "Name=@Folder"` moves it, rewriting links (`Old=New@Folder` does both), `--paste-picture-test` pastes two pictures into the opened note, `--prop-test` adds, fills, renames and removes properties on the opened note, `--side "Note"` opens the side panel, `--side-link "Note#^id"` does what Control+click on that link does, `--side-edit-test "text"` types a line into the side panel and then the main note, `--popover calendar|capture`, `--capture-test "text" [--mark "?"]`, `--attach-test /path/file`, `--propvalue-test "Category=dea"` (types into that property's value, prints what the list offers and presses Return), `--tick-test "task text"` (ticks that task from the Tasks view), `--checkbox-test "task text"` (clicks its checkbox in the opened note and prints the scroll position before and after), `--fold-all`, `--pin-test "Note"`. Collapsed blocks and pins are remembered per file path, so remake the test vault state with `defaults delete local.lapa` keys if a typing test starts from an odd place.
-
-`--perf "Note name"` prints how long the things that must feel instant take (index build, opening the journal, a note, Tasks and a base, typing, a word query, the sidebar search). It types into notes, so run it only on a throwaway vault; a copy of a real vault's `.md` files gives realistic numbers.
-
-`--snapshot` renders the window to a PNG and exits, so a change can be checked without clicking. The scripted typing hooks (`--edit-test`, `--propname-test "typed"`, `--propvalue-test "Key=typed"`, `--fold-refs`, `--complete-test`, `--command-test`, `--structure-test`) type into the opened note and save, so a `diff` shows exactly which lines changed.
-
-## Layout
-
-- `Sources/Editing.swift`: pure text rules (Enter, Tab, move, fields, block ids, frontmatter) and the self-test. No UI.
-- `Sources/Views.swift`: the editor: styling, live preview, collapse, zoom, autocomplete, drawing.
-- `Sources/main.swift`: vault scan and index, pages, journal, tag and task views, window and menus.
-- `Sources/Bases.swift`: Obsidian bases: the YAML subset, the filter and formula language, running a view (all pure), and the table view.
-- `Sources/Settings.swift`: the settings store, what is read from Obsidian, and the Settings window.
-- `Sources/Toolbar.swift`: the toolbar and what its buttons do (capture, calendar, attach, side panel, pins).

@@ -4,3 +4,4 @@ Lapa.build.app/
 test-vault/
 *.png
 !docs/screenshots/*.png
+DEVELOPMENT.md
