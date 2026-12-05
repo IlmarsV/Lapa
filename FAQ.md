@@ -244,7 +244,7 @@ In the app's own preferences on this Mac. Nothing is written into your notes or 
 
 ### How do I start it?
 
-Download `Lapa-0.1.zip` from the [releases page](https://github.com/IlmarsV/Lapa/releases), unzip it, move `Lapa.app` to the Applications folder and open it.
+Download the newest `Lapa` zip from the [releases page](https://github.com/IlmarsV/Lapa/releases), unzip it, move `Lapa.app` to the Applications folder and open it.
 
 The app is not signed by Apple, so macOS blocks the first launch. Open it once, then go to System Settings, Privacy & Security, and click "Open Anyway". On older macOS versions, right-click the app and choose Open instead.
 
