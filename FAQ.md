@@ -30,8 +30,8 @@ Yes. It is written in Swift using Apple's own toolkit, so it starts fast and scr
 
 ### Where does it live?
 
-- The project (code): `~/Developer/Lapa`
-- The app you launch: `~/Developer/Lapa/Lapa.app`
+- The app: wherever you put `Lapa.app`, usually the Applications folder
+- The code: https://github.com/IlmarsV/Lapa
 - Your notes: still in your vault, untouched in place
 
 ## Your notes and safety
@@ -240,19 +240,19 @@ It reads Obsidian's own settings first and marks those "From Obsidian". If Obsid
 
 In the app's own preferences on this Mac. Nothing is written into your notes or into Obsidian's settings folder.
 
-## Setup and changes
+## Setup
 
 ### How do I start it?
 
-```bash
-open ~/Developer/Lapa/Lapa.app
-```
+Download `Lapa-0.1.zip` from the [releases page](https://github.com/IlmarsV/Lapa/releases), unzip it, move `Lapa.app` to the Applications folder and open it.
 
-The first time, macOS may ask for permission to read your Documents folder. Say yes, otherwise it cannot see the vault.
+The app is not signed by Apple, so macOS blocks the first launch. Open it once, then go to System Settings, Privacy & Security, and click "Open Anyway". On older macOS versions, right-click the app and choose Open instead.
+
+The first time, macOS may also ask for permission to read your Documents folder. Say yes, otherwise it cannot see the vault.
 
 ### How does it know where my vault is?
 
-It was told once and remembers. To point it at a different vault, open Settings, General, and press Change next to the vault folder.
+It asks on first launch and remembers. To point it at a different vault, open Settings, General, and press Change next to the vault folder.
 
 ### Why is it called Lapa?
 
