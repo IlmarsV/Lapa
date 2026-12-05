@@ -266,7 +266,7 @@ func moveEdit(_ s: NSString, sel: NSRange, dir: Int) -> Edit? {
 /// Enter at the end of a `key:: value` line under a block: go to the next property,
 /// or start the next block once the last one is filled in.
 /// Enter on a `>` line keeps the quote or callout going. From the end of a callout's title it steps into
-/// the empty body line under it, and on an empty quote line it leaves the block.
+/// the empty body line under it, and on an empty quote line it leaves the block, as Obsidian does.
 func enterOnQuoteLine(_ s: NSString, sel: NSRange, li: LineInfo) -> Edit? {
     let line = s.substring(with: li.content) as NSString
     let local = NSRange(location: 0, length: line.length)
@@ -290,7 +290,13 @@ func enterOnQuoteLine(_ s: NSString, sel: NSRange, li: LineInfo) -> Edit? {
             }
         }
     } else if sel.length == 0, isEmptyQuote(line) {
-        return Edit(range: li.content, text: li.lead, select: NSRange(location: li.content.location + (li.lead as NSString).length, length: 0))
+        // Obsidian reads a line straight under a quote as part of it, so leaving the block also leaves a blank line.
+        var text = li.lead
+        if li.range.location > 0,
+           RX.quoteMark.firstMatch(in: s.substring(with: lineInfo(s, li.range.location - 1).content), range: NSRange(location: 0, length: lineInfo(s, li.range.location - 1).content.length)) != nil {
+            text = li.lead + "\n" + li.lead
+        }
+        return Edit(range: li.content, text: text, select: NSRange(location: li.content.location + (text as NSString).length, length: 0))
     }
     let restFrom = max(NSMaxRange(sel), start)
     let prefix = li.lead + "> "
@@ -995,7 +1001,8 @@ func runSelfTest() -> Bool {
     check("callout title is not split inside its type", enter("> [!note] T", 4), "> [!note] \n> T")
     check("quote continues", enter("> a\n> b", 7), "> a\n> b\n> ")
     check("quote splits", enter("> hello", 4), "> he\n> llo")
-    check("empty quote line leaves the block", enter("> a\n> ", 6), "> a\n")
+    check("empty quote line leaves the block", enter("> a\n> ", 6), "> a\n\n")
+    check("lone empty quote line clears", enter("> ", 2), "")
     check("indented quote keeps its indent", enter("\t> a", 4), "\t> a\n\t> ")
     check("enter after last property starts a block", enter("- a\n  k:: v", 11), "- a\n  k:: v\n- ")
     check("enter between properties adds nothing", enter("- a\n  k:: v\n  j:: w", 11), "- a\n  k:: v\n  j:: w")
