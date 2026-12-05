@@ -21,7 +21,7 @@ You like Obsidian's files and structure but prefer to write in an outliner. Logs
 | Your folders and subfolders, as they are | Outline-first writing |
 | Page properties (the YAML block at the top of a note) | Block properties |
 | `[[wikilinks]]` | Block references |
-| Daily notes and templates | Supertags |
+| Daily notes and templates | Tags with a table and a board |
 | Callouts, quotes, headings, bold, italics | The journal as one long scroll |
 
 ### Is it a real Mac app?
@@ -97,7 +97,7 @@ Four triggers open a small pick-list under the cursor:
 | Type | You get |
 |---|---|
 | `[[` | A list of notes to link to |
-| `#` | A list of tags and supertags |
+| `#` | A list of tags |
 | `((` | A search across blocks, to reference one |
 | `/` | A menu of commands |
 
@@ -141,26 +141,11 @@ A way to point at one specific block from somewhere else, so you do not have to 
 - The reference shows the original block's text. If the original changes, the reference follows.
 - A small number next to a block tells you how many places reference it. Click it to see them.
 
-### What is a supertag?
-
-A tag that comes with a form. Tag a block `#meeting` and it automatically gets the fields a meeting should have (for example date, attendees, outcome).
-
-You define a supertag with a normal note:
-
-```markdown
----
-supertag: meeting
----
-- date::
-- attendees::
-- outcome::
-```
-
-The note's top-level bullets are the fields. Add `extends: event` to the top to inherit all the fields of another supertag.
-
 ### What is a tag page?
 
-Click a tag and you get every block in the vault carrying it, in one place. Two layouts:
+Click a tag and you get everything said about it in one place: the blocks tagged `#sleep` and the lines that link to `[[Sleep]]`, grouped by note like linked references. Click a note's bullet to collapse or expand it.
+
+When the tagged blocks carry fields (`status:: Open`), two more layouts appear:
 
 - **Table:** one row per block, one column per field.
 - **Board:** cards grouped into columns by one field, like a kanban. Drag a card to another column and the app rewrites that field in the note. There is also a "Move to" menu on each card.
@@ -179,7 +164,7 @@ You can mix a tag, a field and its value, plain words, and `todo` (only open tas
 
 ### What is the Journal? (Cmd+J)
 
-Your daily notes in one continuous scroll, newest first. "Load older" shows more. If today's note does not exist yet, a button creates it from your Obsidian daily template. Under the newest day there is an "On this day" section with what you wrote on the same date in past years.
+Your daily notes in one continuous scroll, newest first. "Load older" shows more. If today's note does not exist yet, a button creates it from your Obsidian daily template. Under the newest day there is an "On this day" line with what you wrote on the same date in past years. It starts closed; click its arrow to open it.
 
 ### What is the Tasks view? (Cmd+T)
 
@@ -199,7 +184,7 @@ Type a name and pick either a blank note (it starts with Date, Category and Rela
 
 ### What are backlinks?
 
-At the bottom of a note, a "Linked references" list of every other note that links to it. It catches up a few seconds after you save.
+At the bottom of a note, a "Linked references" list of every other note that links to it, each with the blocks that mention it. The arrow on the heading closes or opens the whole list, and a click on a note's bullet collapses or expands that note's blocks. It catches up a few seconds after you save.
 
 ## Toolbar
 
@@ -207,20 +192,26 @@ At the bottom of a note, a "Linked references" list of every other note that lin
 
 | Button | What it does |
 |---|---|
+| Sidebar | Shows or hides the left sidebar (Control+Cmd+S). The choice is remembered |
 | Back, Forward | Like a browser (Cmd+[ and Cmd+]) |
 | Today | Opens today's daily note. If it does not exist yet, it is created from your daily template (Shift+Cmd+J) |
 | Calendar | A month view. Days with a daily note have a dot. Click a day to open it; an empty day asks before creating it |
 | New note | Asks for a name, starting with today's date, and which template to use (Cmd+N) |
 | Templates | "New note from" a template, shown with the folder it will be filed in. "Insert into this note" drops a template's body where your cursor is |
 | Quick capture | One line straight into today's daily note under Tasks, as a task, idea, question or reminder (Option+Cmd+N) |
-| Attach | Pick a file. It is copied into your attachments folder and embedded where your cursor is |
-| Collapse all, Expand all | Folds or unfolds every block |
 | Pin | Keeps this note in a "Pinned" group at the top of the sidebar |
-| Properties | Shows or hides the properties panel above notes |
-| Side panel | Opens this note in a second pane on the right, so you can go elsewhere in the main one (Option+Cmd+S). Shift+click any link to open it there |
-| Random note | Opens a note at random (not daily notes or templates) |
-| Open in Obsidian | Opens the same note in Obsidian, useful for Bases |
+| Properties | Shows or hides the properties panel above notes. In the panel, click a value or a name to change it, "+ Add property" to add one (it lists the property names your other notes already use first, then offers what you typed as a new one), and × to remove one. A date property takes typed days ("tomorrow", "next friday", "15 dec") and has a small calendar to pick from |
+| Side panel | Opens this note in a second pane on the right, so you can go elsewhere in the main one (Option+Cmd+S). Control+click (or Shift+click) any link, or a note in the sidebar, to open it there. Both panes can be edited at any time |
+| More (the circle with three dots) | Collapse all and Expand all fold or unfold every block. Attach a file copies it into your attachments folder and embeds it where your cursor is. Random note opens a note at random (not daily notes or templates). Open in Obsidian opens the same note there, useful for editing Bases |
 | Settings | The gear (Option+Cmd+,) |
+
+### How do I rename or move a note?
+
+Shift+Cmd+R, More > Rename or Move Note, or right-click the note in the sidebar. Type a new name, pick a folder, or both. Every link to the note in other notes (and in bases) is rewritten to match; aliases, headings and block ids in those links are kept. There is no undo, so rename it back if you change your mind.
+
+### Where do pictures go?
+
+Paste a picture (or a file copied in Finder) into a note and it is stored in your attachments folder and embedded where the cursor is. Pictures are named after the note they go into: `Trip to Riga 1.png`, `Trip to Riga 2.png`, and in a daily note `2026-12-01 photo 1.png`. Other files keep their own name.
 
 Buttons that need a folder you have not set are not shown. With no daily notes folder there is no Today, Calendar or Quick capture, and the Journal leaves the sidebar.
 
@@ -236,7 +227,7 @@ Yes, if today's daily note exists and has a "Todays notes" heading: one line, `-
 |---|---|
 | General | What opens at launch (journal, last note, a chosen note), how fast it saves, which vault |
 | Appearance | Font, code font, size (also Cmd+= and Cmd+-), line spacing, text width, light or dark, accent colour, background, how strong bullets and guide lines are, and whether markdown symbols are hidden |
-| Folders | Daily notes on or off with their folder and template, where new notes go, templates, attachments, new supertag definitions, hidden folders, and which folder each template files into |
+| Folders | Daily notes on or off with their folder and template, where new notes go, templates, attachments, hidden folders, and which folder each template files into |
 | New notes | Date at the start of the name, which properties a blank note starts with, the link from today's daily note |
 
 Changes apply straight away.
@@ -307,7 +298,7 @@ Everything was checked with automated typing, file comparisons and screenshots o
 
 ### What is not built yet?
 
-- Editing values directly in the supertag table
+- Editing values directly in the tag table
 - Renaming a note and updating every link to it
 - "Unlinked references" (mentions of a note's name that are not links yet)
 - Embeds that show a block together with its children
@@ -316,4 +307,4 @@ Everything was checked with automated typing, file comparisons and screenshots o
 
 ### What other ideas are on the list?
 
-Quick capture from anywhere on the Mac, a Todoist round trip, a habit strip on the journal, people and company supertags, viewing a note as it was on an earlier date, asking Claude from inside a note, copying a block as an email, importing meeting notes, and resurfacing old notes. None of these are started.
+Quick capture from anywhere on the Mac, a Todoist round trip, a habit strip on the journal, viewing a note as it was on an earlier date, asking Claude from inside a note, copying a block as an email, importing meeting notes, and resurfacing old notes. None of these are started.

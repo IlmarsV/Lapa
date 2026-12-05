@@ -16,7 +16,7 @@ final class Settings {
     var folders: [String] = []
 
     static let perVault: Set<String> = ["dailyOn", "dailyFolder", "dailyTemplate", "notesFolder", "templatesFolder", "attachmentsFolder",
-                                        "supertagFolder", "hidden", "datePrefix", "blankProps", "linkDaily", "pinned", "lastNote",
+                                        "hidden", "datePrefix", "blankProps", "linkDaily", "pinned", "lastNote",
                                         "launchNote"]
     static let fallback: [String: String] = [
         "font": "iA Writer Quattro S", "codeFont": "", "size": "15", "lineSpacing": "1.22", "width": "medium", "theme": "system",
@@ -82,8 +82,6 @@ final class Settings {
             if let f = named({ $0 == "templates" }) { return (f, .guess) }
         case "attachmentsFolder":
             if let f = obsidian.attachmentsFolder { return (f, .obsidian) }      // Obsidian creates it on first use, and so do we
-        case "supertagFolder":
-            if let f = named({ $0 == "supertags" }) { return (f, .guess) }
         default: break
         }
         return (nil, .none)
@@ -557,7 +555,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             folderRow("New notes go to", hint: nil, key: "notesFolder", unset: "Vault root"),
             folderRow("Templates", hint: "Offered when you make a note", key: "templatesFolder", unset: "Not set: no template menu"),
             folderRow("Attachments", hint: "Files added with Attach", key: "attachmentsFolder", unset: "Not set: Attach is off"),
-            folderRow("New supertag definitions", hint: "Definitions are read from anywhere", key: "supertagFolder", unset: "A “Supertags” folder in the vault root"),
         ]
         let hidden = s.hidden
         let field = NSTextField(string: hidden.paths.joined(separator: ", "))

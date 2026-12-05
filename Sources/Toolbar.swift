@@ -10,6 +10,7 @@ final class ClosureTarget: NSObject {
 
 extension AppController: NSToolbarDelegate, NSToolbarItemValidation {
     private static let specs: [(id: String, symbol: String, label: String, tip: String, action: Selector)] = [
+        ("sidebar", "sidebar.left", "Sidebar", "Show or hide the sidebar (⌃⌘S)", #selector(toggleSidebar)),
         ("back", "chevron.left", "Back", "Back (⌘[)", #selector(goBack)),
         ("forward", "chevron.right", "Forward", "Forward (⌘])", #selector(goForward)),
         ("today", "sun.max", "Today", "Open today's daily note, creating it if needed (⇧⌘J)", #selector(openToday)),
@@ -22,10 +23,11 @@ extension AppController: NSToolbarDelegate, NSToolbarItemValidation {
         ("expand", "arrow.up.left.and.arrow.down.right", "Expand all", "Expand every block", #selector(expandAll)),
         ("pin", "pin", "Pin", "Pin this note to the top of the sidebar", #selector(togglePin)),
         ("props", "list.bullet.rectangle", "Properties", "Show or hide the properties panel", #selector(toggleProps)),
-        ("side", "sidebar.right", "Side panel", "Open this note in a side panel (⌥⌘S). Shift+click a link to open it there", #selector(toggleSide)),
+        ("side", "sidebar.right", "Side panel", "Open this note in a side panel (⌥⌘S). Control+click a link or a note in the sidebar to open it there", #selector(toggleSide)),
         ("random", "shuffle", "Random note", "Open a random note", #selector(openRandom)),
         ("obsidian", "arrow.up.forward.app", "Open in Obsidian", "Open this note in Obsidian", #selector(openInObsidian)),
         ("settings", "gearshape", "Settings", "Settings (⌥⌘,)", #selector(openSettings)),
+        ("more", "ellipsis.circle", "More", "Collapse or expand all blocks, attach a file, random note, open in Obsidian", #selector(newNoteCommand)),
     ]
 
     func buildToolbar() {
@@ -40,13 +42,13 @@ extension AppController: NSToolbarDelegate, NSToolbarItemValidation {
     /// The buttons that make sense for this vault: ones that need a folder that is not set are left out.
     private var wantedItems: [NSToolbarItem.Identifier] {
         let s = Settings.shared
-        var ids = ["back", "forward", "space"]
-        if vault?.dailyFolder != nil { ids += ["today", "calendar"] }
+        // Three groups: getting around and today, making things, and what this note shows. The rest sits under More.
+        _ = s
+        var ids = ["sidebar", "space", "back", "forward", "space"]
+        if vault?.dailyFolder != nil { ids += ["today", "calendar", "capture", "space"] }
         ids.append("newNote")
         if !(vault?.templates.isEmpty ?? true) { ids.append("template") }
-        if vault?.dailyFolder != nil { ids.append("capture") }
-        if s.folder("attachmentsFolder").path != nil { ids.append("attach") }
-        ids += ["flex", "collapse", "expand", "pin", "props", "side", "random", "obsidian", "settings"]
+        ids += ["flex", "pin", "props", "side", "space", "more", "settings"]
         return ids.map { $0 == "space" ? .space : $0 == "flex" ? .flexibleSpace : NSToolbarItem.Identifier($0) }
     }
 
@@ -64,6 +66,11 @@ extension AppController: NSToolbarDelegate, NSToolbarItemValidation {
             m.showsIndicator = true
             m.menu = templateMenu()
             item = m
+        } else if spec.id == "more" {
+            let m = NSMenuToolbarItem(itemIdentifier: id)
+            m.showsIndicator = false
+            m.menu = moreMenu()
+            item = m
         } else {
             item = NSToolbarItem(itemIdentifier: id)
             item.target = self
@@ -73,6 +80,7 @@ extension AppController: NSToolbarDelegate, NSToolbarItemValidation {
         item.label = spec.label
         item.toolTip = spec.tip
         item.isBordered = true
+        if ["sidebar", "back", "forward"].contains(spec.id) { item.isNavigational = true }     // these sit at the leading edge, before the title
         toolbarItems[spec.id] = item
         return item
     }
@@ -86,6 +94,26 @@ extension AppController: NSToolbarDelegate, NSToolbarItemValidation {
             for (i, id) in wanted.enumerated() { toolbar.insertItem(withItemIdentifier: id, at: i) }
         }
         (toolbarItems["template"] as? NSMenuToolbarItem)?.menu = templateMenu()
+        (toolbarItems["more"] as? NSMenuToolbarItem)?.menu = moreMenu()
+    }
+
+    /// The actions that are used now and then, kept out of the bar itself. Attach is left out when no attachments folder is set.
+    private func moreMenu() -> NSMenu {
+        let menu = NSMenu(title: "More")
+        func add(_ title: String, _ symbol: String, _ action: Selector) {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        }
+        add("Rename or Move Note…", "pencil.line", #selector(renameCommand))
+        menu.addItem(.separator())
+        add("Collapse All Blocks", "arrow.down.right.and.arrow.up.left", #selector(collapseAll))
+        add("Expand All Blocks", "arrow.up.left.and.arrow.down.right", #selector(expandAll))
+        menu.addItem(.separator())
+        if Settings.shared.folder("attachmentsFolder").path != nil { add("Attach a File…", "paperclip", #selector(attachCommand)) }
+        add("Random Note", "shuffle", #selector(openRandom))
+        add("Open in Obsidian", "arrow.up.forward.app", #selector(openInObsidian))
+        return menu
     }
 
     /// The single note on screen, if that is what is showing (not the journal, tasks or a tag page).
@@ -104,6 +132,11 @@ extension AppController: NSToolbarDelegate, NSToolbarItemValidation {
             item.image = NSImage(systemSymbolName: pinned ? "pin.fill" : "pin", accessibilityDescription: "Pin")
             item.toolTip = pinned ? "Unpin this note" : "Pin this note to the top of the sidebar"
             return currentNote != nil
+        case "props":
+            let on = Settings.shared.isOn("showProps")
+            item.image = NSImage(systemSymbolName: on ? "list.bullet.rectangle.fill" : "list.bullet.rectangle", accessibilityDescription: "Properties")
+            item.toolTip = on ? "Hide the properties panel" : "Show the properties panel"
+            return true
         default: return true
         }
     }
@@ -123,6 +156,8 @@ extension AppController: NSToolbarDelegate, NSToolbarItemValidation {
         Theme.apply(Settings.shared)
         scroll.backgroundColor = Theme.background
         sideScroll.backgroundColor = Theme.background
+        sidebarView.needsDisplay = true
+        outline.reloadData()
         if rescan { self.rescan() } else { refreshToolbar() }
         let position = scroll.contentView.bounds.origin
         let side = sidePage?.note.name
@@ -322,14 +357,33 @@ extension AppController: NSToolbarDelegate, NSToolbarItemValidation {
     }
 
     /// Copies a file into the attachments folder (never over an existing one) and embeds it at the caret.
-    func attach(_ file: URL) -> String? {
-        guard let rel = Settings.shared.folder("attachmentsFolder").path, let page = pages.first, page.text.isEditable else { return nil }
+    func attach(_ file: URL, to target: PageView? = nil) -> String? {
+        store(named: file.lastPathComponent, in: target) { try FileManager.default.copyItem(at: file, to: $0) }
+    }
+
+    /// Stores picture data (a pasted screenshot, say) the same way.
+    func attachPicture(_ data: Data, ext: String, to target: PageView? = nil) -> String? {
+        store(named: "Picture." + ext, in: target) { try data.write(to: $0, options: .withoutOverwriting) }
+    }
+
+    /// The page being typed in: the one holding the caret, else the first one shown.
+    private var typingPage: PageView? {
+        allPages.first { $0.text === window.firstResponder } ?? pages.first
+    }
+
+    /// Puts a file into the attachments folder and embeds it at the caret. A picture is named after the note
+    /// it goes into; any other file keeps its name. Nothing already in the folder is overwritten.
+    private func store(named original: String, in target: PageView?, write: (URL) throws -> Void) -> String? {
+        guard let rel = Settings.shared.folder("attachmentsFolder").path, let page = target ?? typingPage, page.text.isEditable else { return nil }
         let folder = vault.root.appendingPathComponent(rel)
         let fm = FileManager.default
-        let name = freeFileName(file.lastPathComponent) { fm.fileExists(atPath: folder.appendingPathComponent($0).path) }
+        let taken: (String) -> Bool = { fm.fileExists(atPath: folder.appendingPathComponent($0).path) }
+        let ext = (original as NSString).pathExtension
+        let name = pictureExtensions.contains(ext.lowercased()) ? pictureName(note: page.note.name, ext: ext, taken: taken)
+                                                               : freeFileName(original, taken: taken)
         do {
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-            try fm.copyItem(at: file, to: folder.appendingPathComponent(name))
+            try write(folder.appendingPathComponent(name))
         } catch {
             NSAlert(error: error).runModal()
             return nil

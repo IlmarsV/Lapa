@@ -36,6 +36,7 @@ enum RX {
     static let query = rx("\\{\\{query[ \\t]+([^}\\n]*)\\}\\}")
     static let fmKey = rx("^([^\\s#\\-][^:]*?):(?:[ \\t]+(.*))?$")
     static let fmItem = rx("^[ \\t]*-[ \\t]+(.*)$")
+    static let baseEmbed = rx("!\\[\\[([^\\]\\|\\n]+?\\.base(?:#[^\\]\\|\\n]*)?)(?:\\|[^\\]\\n]*)?\\]\\]")
 }
 
 struct LineInfo {
@@ -292,33 +293,6 @@ func enterOnPropertyLine(_ s: NSString, sel: NSRange, li: LineInfo) -> Edit? {
                 select: NSRange(location: sel.location + (text as NSString).length, length: 0))
 }
 
-/// The lines to add under a block so it carries every field of a supertag it does not have yet.
-/// `caret` is where typing should continue: the first new field with no default.
-func fieldInsertion(_ s: NSString, item li: LineInfo, fields: [(String, String)]) -> (at: Int, text: String, caret: Int)? {
-    var ownEnd = NSMaxRange(li.content)
-    var have = Set<String>()
-    var probe = NSMaxRange(li.range)
-    while probe < s.length {
-        let n = lineInfo(s, probe)
-        if n.isBlank || n.isItem || n.width == 0 { break }
-        let line = s.substring(with: n.content)
-        if let m = RX.propLine.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) {
-            have.insert((line as NSString).substring(with: m.range(at: 1)).lowercased())
-        }
-        ownEnd = NSMaxRange(n.content)
-        probe = NSMaxRange(n.range)
-    }
-    let missing = fields.filter { !have.contains($0.0.lowercased()) }
-    guard !missing.isEmpty else { return nil }
-    let pad = li.lead + String(repeating: " ", count: (li.marker as NSString).length)
-    var text = ""
-    var caret: Int?
-    for (name, value) in missing {
-        text += "\n" + pad + name + ":: " + value
-        if caret == nil && value.isEmpty { caret = ownEnd + (text as NSString).length }
-    }
-    return (ownEnd, text, caret ?? ownEnd + (text as NSString).length)
-}
 
 /// Splits a note into its YAML frontmatter block (kept byte for byte) and its body.
 func splitFront(_ text: String) -> (front: String, body: String) {
@@ -409,12 +383,73 @@ func listValues(_ typed: String) -> (values: [String], allLinks: Bool) {
     return (typed.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }, false)
 }
 
+/// The value being typed in a property field: the part after the last comma that is not inside a `[[link]]`.
+/// `start` is where it begins (UTF-16), `query` is it without spaces or link brackets.
+func propSegment(_ typed: String) -> (start: Int, query: String) {
+    let ns = typed as NSString
+    var depth = 0, start = 0, i = 0
+    while i < ns.length {
+        let c = ns.character(at: i)
+        let pair = i + 1 < ns.length ? ns.character(at: i + 1) : 0
+        if c == 91, pair == 91 { depth += 1; i += 2; continue }               // [[
+        if c == 93, pair == 93 { depth = max(0, depth - 1); i += 2; continue }  // ]]
+        if c == 44, depth == 0 { start = i + 1 }                                // ,
+        i += 1
+    }
+    while start < ns.length, ns.character(at: start) == 32 { start += 1 }
+    var q = ns.substring(from: start).trimmingCharacters(in: .whitespaces)
+    if q.hasPrefix("[[") { q = String(q.dropFirst(2)) }
+    if q.hasSuffix("]]") { q = String(q.dropLast(2)) }
+    return (start, q)
+}
+
+/// For a property whose values are links in the rest of the vault: plain words become `[[links]]`.
+func linkified(_ values: [String]) -> [String] {
+    values.map { $0.hasPrefix("[[") && $0.hasSuffix("]]") ? $0 : "[[" + $0 + "]]" }
+}
+
 /// Rewrites one list property as `key:` followed by one quoted `- "value"` line per value.
 func setListProp(_ front: String, _ prop: Prop, _ values: [String]) -> String {
     var lines = front.components(separatedBy: "\n")
     guard prop.line < lines.count, prop.end < lines.count, prop.end >= prop.line else { return front }
     let items = values.map { "  - \"" + $0.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
     lines.replaceSubrange(prop.line...prop.end, with: ["\(prop.key):"] + items)
+    return lines.joined(separator: "\n")
+}
+
+/// A property name as typed -> the name to write, or nil when it cannot be a YAML key here.
+func cleanPropKey(_ typed: String) -> String? {
+    let key = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let first = key.first, !key.contains(":"), !key.contains("\n"), !"#-[]{}&*!|>'\"%@`?,".contains(first) else { return nil }
+    return key
+}
+
+/// Adds an empty `key:` as the last property, creating the frontmatter block if the note has none.
+/// Nil when the name is not usable or the note already has that property.
+func addProp(_ front: String, key typed: String) -> String? {
+    guard let key = cleanPropKey(typed), !parseProps(front).contains(where: { $0.key.lowercased() == key.lowercased() }) else { return nil }
+    if front.isEmpty { return "---\n\(key):\n---\n" }
+    var lines = front.components(separatedBy: "\n")
+    guard let close = lines.indices.last(where: { $0 > 0 && lines[$0].hasPrefix("---") }) else { return nil }
+    lines.insert(key + (lines[0].hasSuffix("\r") ? ":\r" : ":"), at: close)
+    return lines.joined(separator: "\n")
+}
+
+/// Renames a property on its own line; its value and any list items under it are left as they are.
+func renameProp(_ front: String, _ prop: Prop, to typed: String) -> String? {
+    guard let key = cleanPropKey(typed), key != prop.key else { return nil }
+    if key.lowercased() != prop.key.lowercased(), parseProps(front).contains(where: { $0.key.lowercased() == key.lowercased() }) { return nil }
+    var lines = front.components(separatedBy: "\n")
+    guard prop.line < lines.count, lines[prop.line].hasPrefix(prop.key) else { return nil }
+    lines[prop.line] = key + lines[prop.line].dropFirst(prop.key.count)
+    return lines.joined(separator: "\n")
+}
+
+/// Removes a property with its value lines and nothing else.
+func removeProp(_ front: String, _ prop: Prop) -> String {
+    var lines = front.components(separatedBy: "\n")
+    guard prop.line > 0, prop.end >= prop.line, prop.end < lines.count else { return front }
+    lines.removeSubrange(prop.line...prop.end)
     return lines.joined(separator: "\n")
 }
 
@@ -478,6 +513,150 @@ func friendlyDay(_ iso: String) -> String {
     return show.string(from: date) + " · " + relative
 }
 
+/// Mentions as an outline: one bullet per note with the mentioning lines nested under it, so each note
+/// can be collapsed and expanded. A line listed twice for a note is kept once.
+func referenceOutline(_ groups: [(note: String, lines: [String])]) -> String {
+    var out = ""
+    for g in groups {
+        out += "- [[\(g.note)]]\n"
+        var seen = Set<String>()
+        for line in g.lines {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if !t.isEmpty, seen.insert(t).inserted { out += "\t- \(t)\n" }
+        }
+    }
+    return out
+}
+
+/// What "Add property" offers: names other notes already use (most used first, minus the ones this note has),
+/// then the typed words as a new name. `used` is (name, how many notes).
+func propNameChoices(_ typed: String, used: [(String, Int)], have: [String]) -> [(title: String, detail: String, insert: String)] {
+    let q = typed.lowercased().trimmingCharacters(in: .whitespaces)
+    let taken = Set(have.map { $0.lowercased() })
+    func rank(_ name: String) -> Int? {
+        let n = name.lowercased()
+        if q.isEmpty || n.hasPrefix(q) { return 0 }
+        if n.contains(" " + q) { return 1 }
+        return n.contains(q) ? 2 : nil
+    }
+    var out = used.compactMap { name, count -> (Int, Int, String)? in
+        guard !taken.contains(name.lowercased()), let r = rank(name) else { return nil }
+        return (r, -count, name)
+    }.sorted { $0 < $1 }.prefix(8).map { (title: $0.2, detail: "used in \(-$0.1) note\($0.1 == -1 ? "" : "s")", insert: $0.2) }
+    let name = typed.trimmingCharacters(in: .whitespaces)
+    if !q.isEmpty, !taken.contains(q), !used.contains(where: { $0.0.lowercased() == q }) {
+        out.append((title: name, detail: "new property", insert: name))
+    }
+    return out
+}
+
+// MARK: - Dates in properties
+
+/// True when a property holds a date: Obsidian says so, or its name does, or the notes that fill it mostly hold dates.
+func holdsDate(type: String, key: String, used: [String]) -> Bool {
+    if type == "date" || type == "datetime" { return true }
+    if !type.isEmpty && type != "text" { return false }
+    let dated = used.filter { $0.range(of: #"^\d{4}-\d{2}-\d{2}"#, options: .regularExpression) != nil }.count
+    if !used.isEmpty { return dated * 2 > used.count }
+    let words = Set(key.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted))
+    return !words.isDisjoint(with: ["date", "due", "deadline", "start", "end", "started", "ended", "finished", "birthday"])
+}
+
+private let weekdayNames = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+private let monthNames = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+
+/// Reads a day the way people type it ("tomorrow", "fri", "next monday", "in 2 weeks", "15 dec", "15.12", "2026-12-15")
+/// and gives it as an ISO day. `today` is an ISO day. Nil when it is not a date.
+func parseTypedDate(_ typed: String, today: String) -> String? {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.timeZone = TimeZone(identifier: "UTC")
+    f.dateFormat = "yyyy-MM-dd"
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: "UTC")!
+    guard let now = f.date(from: today) else { return nil }
+    let t = typed.lowercased().trimmingCharacters(in: .whitespaces)
+    guard !t.isEmpty else { return nil }
+    func plus(_ days: Int) -> String { f.string(from: cal.date(byAdding: .day, value: days, to: now)!) }
+    func make(_ y: Int?, _ m: Int, _ d: Int) -> String? {
+        let thisYear = cal.component(.year, from: now)
+        var year = y ?? thisYear
+        if year < 100 { year += 2000 }
+        func build(_ yy: Int) -> Date? {
+            guard let date = cal.date(from: DateComponents(year: yy, month: m, day: d)),
+                  cal.component(.month, from: date) == m, cal.component(.day, from: date) == d else { return nil }
+            return date
+        }
+        guard var date = build(year) else { return nil }
+        if y == nil, date < now, let next = build(year + 1) { date = next }     // "15 jan" in December means the coming one
+        return f.string(from: date)
+    }
+    func month(_ word: String) -> Int? {
+        guard word.count >= 3 else { return nil }
+        return monthNames.firstIndex { $0.hasPrefix(word) }.map { $0 + 1 }
+    }
+    func weekday(_ word: String) -> Int? {
+        guard word.count >= 3 else { return nil }
+        return weekdayNames.firstIndex { $0.hasPrefix(word) }
+    }
+    if "today".hasPrefix(t) && t.count >= 3 || t == "now" { return plus(0) }
+    if "tomorrow".hasPrefix(t) && t.count >= 3 { return plus(1) }
+    if "yesterday".hasPrefix(t) && t.count >= 3 { return plus(-1) }
+    let words = t.components(separatedBy: CharacterSet(charactersIn: " ,")).filter { !$0.isEmpty }
+    let current = cal.component(.weekday, from: now) - 1
+    if words.count == 1, let w = weekday(words[0]) { return plus((w - current + 6) % 7 + 1) }      // the coming one, never today
+    if words.count == 2, words[0] == "next" {
+        if let w = weekday(words[1]) { return plus((w - current + 6) % 7 + 1) }
+        if words[1] == "week" { return plus(7) }
+        if words[1] == "month" { return f.string(from: cal.date(byAdding: .month, value: 1, to: now)!) }
+        if words[1] == "year" { return f.string(from: cal.date(byAdding: .year, value: 1, to: now)!) }
+    }
+    // "in 3 days", "3 weeks", "+3"
+    var rest = words
+    if rest.first == "in" { rest.removeFirst() }
+    if rest.count == 1, rest[0].hasPrefix("+"), let n = Int(rest[0].dropFirst()) { return plus(n) }
+    if rest.count == 2, let n = Int(rest[0]) {
+        let unit = rest[1]
+        if "days".hasPrefix(unit) { return plus(n) }
+        if "weeks".hasPrefix(unit) { return plus(n * 7) }
+        if "months".hasPrefix(unit) && unit.count >= 2 { return f.string(from: cal.date(byAdding: .month, value: n, to: now)!) }
+        if "years".hasPrefix(unit) { return f.string(from: cal.date(byAdding: .year, value: n, to: now)!) }
+    }
+    // "15 dec", "dec 15", with or without a year
+    if words.count == 2 || words.count == 3 {
+        let year = words.count == 3 ? Int(words[2]) : nil
+        if words.count == 2 || year != nil {
+            if let d = Int(words[0]), let m = month(words[1]) { return make(year, m, d) }
+            if let m = month(words[0]), let d = Int(words[1]) { return make(year, m, d) }
+        }
+    }
+    // Numbers: 2026-12-15, 15.12.2026, 15/12, 15-12-26 (day first)
+    let nums = t.components(separatedBy: CharacterSet(charactersIn: "-./")).map { Int($0) }
+    if nums.count >= 2, nums.count <= 3, !nums.contains(where: { $0 == nil }), t.range(of: #"^[\d./-]+$"#, options: .regularExpression) != nil {
+        let n = nums.map { $0! }
+        if n[0] > 31 { return n.count == 3 ? make(n[0], n[1], n[2]) : nil }
+        return make(n.count == 3 ? n[2] : nil, n[1], n[0])
+    }
+    return nil
+}
+
+/// What a date property offers: the usual days when nothing is typed, then whatever the typed words mean.
+func dateChoices(_ typed: String, today: String) -> [(title: String, day: String)] {
+    let q = typed.lowercased().trimmingCharacters(in: .whitespaces)
+    let presets = ["Today", "Tomorrow", "Next Monday", "In a week", "In a month"]
+    func day(_ name: String) -> String {
+        parseTypedDate(name == "In a week" ? "next week" : name == "In a month" ? "next month" : name, today: today) ?? today
+    }
+    if q.isEmpty { return presets.map { ($0, day($0)) } }
+    var out: [(title: String, day: String)] = []
+    if let d = parseTypedDate(q, today: today) { out.append((typed.trimmingCharacters(in: .whitespaces), d)) }
+    for p in presets where p.lowercased().hasPrefix(q) || p.lowercased().contains(" " + q) {
+        let d = day(p)
+        if !out.contains(where: { $0.day == d }) { out.append((p, d)) }
+    }
+    return out
+}
+
 func isoDay(offset: Int) -> String {
     let f = DateFormatter()
     f.locale = Locale(identifier: "en_US_POSIX")
@@ -489,6 +668,17 @@ func linkTarget(_ raw: String) -> String {
     var t = raw
     if let i = t.firstIndex(where: { $0 == "#" || $0 == "^" }) { t = String(t[..<i]) }
     return (t.components(separatedBy: "/").last ?? t).trimmingCharacters(in: .whitespaces)
+}
+
+/// What a link opens in the side panel: the note's name and the block to show in it.
+/// Nil for targets that are not a note (web links, tasks:, tag:, the journal) and so open in the main pane.
+func sidePanelTarget(_ raw: String) -> (name: String, blockId: String?)? {
+    let page = raw.components(separatedBy: "#").first ?? raw
+    guard !page.contains(":") else { return nil }
+    let name = linkTarget(raw)
+    guard !name.isEmpty else { return nil }
+    let id = raw.range(of: "#^").map { String(raw[$0.upperBound...]).trimmingCharacters(in: .whitespaces) }
+    return (name, id?.isEmpty == false ? id : nil)
 }
 
 // MARK: - Self test
@@ -561,7 +751,26 @@ func queryMatches(_ q: ParsedQuery, line: String, props: [String: String]) -> Bo
     return segs.allSatisfy { $0.allSatisfy { low.contains($0) } }
 }
 
-/// Adds `line` as the last entry of the section under a heading whose title is one of `headings`
+/// Changes the checkbox of the first bullet whose trimmed line is `raw` to `mark` ("x" or " ").
+/// Only the one character inside the brackets changes. Nil when no such task line exists.
+func setTaskMark(_ text: String, raw: String, mark: String) -> String? {
+    var lines = text.components(separatedBy: "\n")
+    var fence = false
+    for (n, line) in lines.enumerated() {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("```") { fence.toggle(); continue }
+        guard !fence, t == raw else { continue }
+        let ns = line as NSString
+        let info = lineInfo(ns, 0)
+        guard info.isItem, info.task != nil else { continue }
+        let at = (info.lead as NSString).length + (info.marker as NSString).length + 1
+        guard at < ns.length else { continue }
+        lines[n] = ns.replacingCharacters(in: NSRange(location: at, length: 1), with: mark)
+        return lines.joined(separator: "\n")
+    }
+    return nil
+}
+
 /// (compared without case, apostrophes or trailing punctuation). Only that one line is added.
 /// With no such heading: appended to the end when `appendIfMissing`, otherwise nil.
 func insertUnderHeading(_ text: String, headings: [String], line: String, appendIfMissing: Bool) -> String? {
@@ -618,6 +827,71 @@ func freeFileName(_ name: String, taken: (String) -> Bool) -> String {
     return ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)"
 }
 
+/// A link target as written (`Folder/Old#heading`) -> what it should read after the note it points at was renamed
+/// or moved, or nil when it points somewhere else or needs no change. `bare` says whether a link by name alone
+/// resolves to this note (false when another note with the same name comes first).
+func retargetLink(_ target: String, oldName: String, oldFolder: String, newName: String, newFolder: String, bare: Bool) -> String? {
+    let hash = target.firstIndex(of: "#")
+    let anchor = hash.map { String(target[$0...]) } ?? ""
+    let path = String(target[..<(hash ?? target.endIndex)]).trimmingCharacters(in: .whitespaces)
+    guard !path.isEmpty else { return nil }                 // [[#heading]] stays inside its own note
+    var parts = path.components(separatedBy: "/")
+    var file = parts.removeLast()
+    let hadExtension = file.lowercased().hasSuffix(".md")
+    if hadExtension { file = String(file.dropLast(3)) }
+    guard file.lowercased() == oldName.lowercased() else { return nil }
+    let prefix = parts.joined(separator: "/").lowercased()
+    var result = newName
+    if prefix.isEmpty {
+        guard bare else { return nil }
+    } else {
+        let folder = oldFolder.lowercased()
+        guard folder == prefix || folder.hasSuffix("/" + prefix) else { return nil }     // a path to some other note of that name
+        if !newFolder.isEmpty { result = newFolder + "/" + newName }
+    }
+    let rebuilt = result + (hadExtension ? ".md" : "") + anchor
+    return rebuilt == target ? nil : rebuilt
+}
+
+/// Rewrites every wikilink and embed in `text` that points at the renamed or moved note. Aliases, headings and
+/// block ids are kept, and nothing else in the text is touched.
+func retargetLinks(in text: String, oldName: String, oldFolder: String, newName: String, newFolder: String, bare: Bool) -> String {
+    let ns = text as NSString
+    var out = ""
+    var last = 0
+    for m in RX.link.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+        let r = m.range(at: 1)
+        guard let new = retargetLink(ns.substring(with: r), oldName: oldName, oldFolder: oldFolder, newName: newName, newFolder: newFolder, bare: bare) else { continue }
+        out += ns.substring(with: NSRange(location: last, length: r.location - last)) + new
+        last = NSMaxRange(r)
+    }
+    return last == 0 ? text : out + ns.substring(from: last)
+}
+
+/// A note name as typed -> the file name to use (without ".md"), or nil when it cannot be one.
+func cleanNoteName(_ typed: String) -> String? {
+    var name = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+    if name.lowercased().hasSuffix(".md") { name = String(name.dropLast(3)).trimmingCharacters(in: .whitespaces) }
+    guard !name.isEmpty, !name.hasPrefix("."), name.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:#^[]|")) == nil else { return nil }
+    return name
+}
+
+let pictureExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "heif", "webp", "tiff", "tif", "bmp", "svg"]
+
+/// The file name a picture gets in the attachments folder: "<note> 1.png", "<note> 2.png" … and, in a daily note
+/// (one named by its date), "<date> photo 1.png", "<date> photo 2.png" …
+func pictureName(note: String, ext: String, taken: (String) -> Bool) -> String {
+    var base = note.trimmingCharacters(in: .whitespaces)
+    for bad in ["/", ":", "\\", "|", "#", "^", "[", "]"] { base = base.replacingOccurrences(of: bad, with: "-") }
+    if base.isEmpty { base = "Picture" }
+    let ns = base as NSString
+    if ns.length == 10, RX.isoDate.firstMatch(in: base, range: NSRange(location: 0, length: 10)) != nil { base += " photo" }
+    let suffix = ext.isEmpty ? "" : "." + ext.lowercased()
+    var n = 1
+    while taken("\(base) \(n)\(suffix)") { n += 1 }
+    return "\(base) \(n)\(suffix)"
+}
+
 /// The frontmatter a blank note starts with, from a list such as "Date, Category, Related".
 func blankNoteText(props: String, today: String) -> String {
     let keys = props.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -633,6 +907,33 @@ func runSelfTest() -> Bool {
             print("FAIL \(name)\n  got:  \(got.debugDescription)\n  want: \(want.debugDescription)")
         }
     }
+    check("reference outline", referenceOutline([("2026-12-05", ["slept 4h #sleep", " slept 4h #sleep ", "see [[Sleep]]"]), ("Health", [])]),
+          "- [[2026-12-05]]\n\t- slept 4h #sleep\n\t- see [[Sleep]]\n- [[Health]]\n")
+    let usedNames = [("Status", 9), ("Start", 4), ("Category", 20), ("End date", 4)]
+    check("prop names empty", propNameChoices("", used: usedNames, have: ["category"]).map { $0.title }.joined(separator: ","), "Status,End date,Start")
+    check("prop names typed", propNameChoices("sta", used: usedNames, have: []).map { $0.title + ":" + $0.detail }.joined(separator: ","),
+          "Status:used in 9 notes,Start:used in 4 notes,sta:new property")
+    check("prop names exact", propNameChoices("status", used: usedNames, have: []).map { $0.title }.joined(separator: ","), "Status")
+    check("prop names taken", propNameChoices("Category", used: usedNames, have: ["Category"]).map { $0.title }.joined(separator: ","), "")
+    // Dates in properties. 2026-12-05 is a Saturday.
+    let sat = "2026-12-05"
+    for (typed, want) in [("today", "2026-12-05"), ("tom", "2026-12-06"), ("yesterday", "2026-12-04"), ("mon", "2026-12-07"),
+                          ("next friday", "2026-12-11"), ("saturday", "2026-12-12"), ("in 3 days", "2026-12-08"), ("2 weeks", "2026-12-19"),
+                          ("+10", "2026-12-15"), ("next month", "2027-01-05"), ("15 dec", "2026-12-15"), ("jan 15", "2027-01-15"),
+                          ("3 March 2027", "2027-03-03"), ("15.12", "2026-12-15"), ("15/12/26", "2026-12-15"), ("2027-02-01", "2027-02-01"),
+                          ("31.02", "nil"), ("Acme", "nil"), ("7", "nil"), ("", "nil")] {
+        check("typed date \(typed)", parseTypedDate(typed, today: sat) ?? "nil", want)
+    }
+    check("date choices empty", dateChoices("", today: sat).map { $0.title + "=" + $0.day }.joined(separator: ","),
+          "Today=2026-12-05,Tomorrow=2026-12-06,Next Monday=2026-12-07,In a week=2026-12-12,In a month=2027-01-05")
+    check("date choices typed", dateChoices("to", today: sat).map { $0.title }.joined(separator: ","), "Today,Tomorrow")
+    check("date choices parsed", dateChoices("15 dec", today: sat).map { $0.day }.joined(separator: ","), "2026-12-15")
+    check("date prop by type", String(holdsDate(type: "date", key: "Proposed", used: [])), "true")
+    check("date prop by name", String(holdsDate(type: "", key: "Start date", used: [])), "true")
+    check("date prop by name 2", String(holdsDate(type: "", key: "Friend", used: [])), "false")
+    check("date prop by values", String(holdsDate(type: "", key: "When", used: ["2026-01-01", "2026-02-01", "soon"])), "true")
+    check("date prop not by values", String(holdsDate(type: "", key: "End", used: ["Draft", "Done"])), "false")
+    check("date prop other type", String(holdsDate(type: "number", key: "Start", used: [])), "false")
     func enter(_ t: String, _ at: Int) -> String {
         applyEdit(t, enterEdit(t as NSString, sel: NSRange(location: at, length: 0), unit: "\t"))
     }
@@ -656,11 +957,6 @@ func runSelfTest() -> Bool {
     check("paragraph is left alone", enter("plain text", 5), "plain text")
     check("enter after last property starts a block", enter("- a\n  k:: v", 11), "- a\n  k:: v\n- ")
     check("enter between properties adds nothing", enter("- a\n  k:: v\n  j:: w", 11), "- a\n  k:: v\n  j:: w")
-    let tagged = "\t- call #meeting\n\t  status:: Done\n- next" as NSString
-    let ins = fieldInsertion(tagged, item: lineInfo(tagged, 3), fields: [("owner", ""), ("status", "Open"), ("due", "")])
-    check("supertag adds only missing fields", ins.map { tagged.replacingCharacters(in: NSRange(location: $0.at, length: 0), with: $0.text) } ?? "",
-          "\t- call #meeting\n\t  status:: Done\n\t  owner:: \n\t  due:: \n- next")
-    check("caret lands on first empty field", ins.map { "\($0.caret - $0.at)" } ?? "", "12")
 
     let note = "---\nDate: 2026-11-28\nCategory:\n  - \"[[Meeting]]\"\nMood:\n---\n- body\n"
     let (front, body) = splitFront(note)
@@ -739,6 +1035,143 @@ func runSelfTest() -> Bool {
     check("free file name", freeFileName("a.png", taken: { ["a.png", "a 2.png"].contains($0) }), "a 3.png")
     check("blank note text", blankNoteText(props: "Date, Category", today: "2026-11-30"), "---\nDate: 2026-11-30\nCategory:\n---\n- ")
     check("blank note without properties", blankNoteText(props: " ", today: "2026-11-30"), "- ")
+    func relink(_ t: String, bare: Bool = true, to: String = "New", folder: String = "5. Notes/Projects") -> String {
+        retargetLinks(in: t, oldName: "Old note", oldFolder: "5. Notes/Projects", newName: to, newFolder: folder, bare: bare)
+    }
+    check("rename link", relink("- see [[Old note]] and [[Other]]"), "- see [[New]] and [[Other]]")
+    check("rename link keeps alias, heading and block", relink("[[old note|the old one]] [[Old note#Plan]] ![[Old note#^ab12]]"), "[[New|the old one]] [[New#Plan]] ![[New#^ab12]]")
+    check("rename link in a property", relink("---\nRelated:\n  - \"[[Old note]]\"\n---\n"), "---\nRelated:\n  - \"[[New]]\"\n---\n")
+    check("rename path link", relink("[[5. Notes/Projects/Old note]] [[Projects/Old note.md]]"), "[[5. Notes/Projects/New]] [[5. Notes/Projects/New.md]]")
+    check("move updates path links only", relink("[[Old note]] [[Projects/Old note|x]]", to: "Old note", folder: "Archive"), "[[Old note]] [[Archive/Old note|x]]")
+    check("move to the vault root", relink("[[Projects/Old note]]", to: "Old note", folder: ""), "[[Old note]]")
+    check("link to another note of that name", relink("[[Elsewhere/Old note]] [[Old note 2]] [[#Old note]]"), "[[Elsewhere/Old note]] [[Old note 2]] [[#Old note]]")
+    check("bare link when another note owns the name", relink("[[Old note]] [[Projects/Old note]]", bare: false), "[[Old note]] [[5. Notes/Projects/New]]")
+    check("note name cleaned", cleanNoteName("  Plan.md ") ?? "nil", "Plan")
+    check("note name with a slash", cleanNoteName("a/b") ?? "nil", "nil")
+    check("picture in a note", pictureName(note: "Trip to Riga", ext: "PNG", taken: { _ in false }), "Trip to Riga 1.png")
+    check("third picture in a note", pictureName(note: "Trip to Riga", ext: "jpg", taken: { ["Trip to Riga 1.jpg", "Trip to Riga 2.jpg"].contains($0) }), "Trip to Riga 3.jpg")
+    check("picture in a daily note", pictureName(note: "2026-12-01", ext: "png", taken: { $0 == "2026-12-01 photo 1.png" }), "2026-12-01 photo 2.png")
+    check("picture name without path marks", pictureName(note: "Q4: plan/draft", ext: "png", taken: { _ in false }), "Q4- plan-draft 1.png")
+    // Adding, renaming and removing properties
+    let pf = "---\nDate: 2026-01-15\nCategory:\n  - \"[[Personal growth]]\"\nMood: 7\n---\n"
+    let pp = parseProps(pf)
+    check("add prop", addProp(pf, key: " Status ") ?? "nil", "---\nDate: 2026-01-15\nCategory:\n  - \"[[Personal growth]]\"\nMood: 7\nStatus:\n---\n")
+    check("add prop to a note without frontmatter", addProp("", key: "Status") ?? "nil", "---\nStatus:\n---\n")
+    check("add prop that exists", addProp(pf, key: "mood") ?? "nil", "nil")
+    check("add prop with a bad name", addProp(pf, key: "a: b") ?? "nil", "nil")
+    check("add prop keeps CRLF", addProp("---\r\nA: 1\r\n---\r\n", key: "B") ?? "nil", "---\r\nA: 1\r\nB:\r\n---\r\n")
+    check("rename prop", renameProp(pf, pp[2], to: "Energy") ?? "nil", "---\nDate: 2026-01-15\nCategory:\n  - \"[[Personal growth]]\"\nEnergy: 7\n---\n")
+    check("rename list prop keeps items", renameProp(pf, pp[1], to: "Area") ?? "nil", "---\nDate: 2026-01-15\nArea:\n  - \"[[Personal growth]]\"\nMood: 7\n---\n")
+    check("rename prop to a taken name", renameProp(pf, pp[2], to: "date") ?? "nil", "nil")
+    check("remove prop", removeProp(pf, pp[2]), "---\nDate: 2026-01-15\nCategory:\n  - \"[[Personal growth]]\"\n---\n")
+    check("remove list prop with its items", removeProp(pf, pp[1]), "---\nDate: 2026-01-15\nMood: 7\n---\n")
+    // Bases
+    let baseText = """
+    filters:
+      and:
+        - Category.contains(link("Deals"))
+        - not:
+            - file.name.contains("template")
+    formulas:
+      days_open: if(Proposed, (today() - Proposed).days, "")
+      kind: if(file.hasTag("deal/big"), "Big", "Small")
+    properties:
+      Value:
+        displayName: Value ($/mo)
+      formula.days_open:
+        displayName: Days open
+    views:
+      - type: table
+        name: Open
+        filters:
+          and:
+            - Closed.isEmpty()
+        groupBy:
+          property: Stage
+          direction: ASC
+        order:
+          - file.name
+          - Value
+          - formula.days_open
+        sort:
+          - property: Value
+            direction: DESC
+        summaries:
+          Value: Sum
+        columnSize:
+          file.name: 320
+          note.Value: 90
+      - type: cards
+        name: Closed
+        filters:
+          and:
+            - '!note["Closed"].isEmpty()'
+        order:
+          - file.name
+          - formula.kind
+    """
+    func brow(_ name: String, _ front: String, _ body: String = "", folder: String = "Deals") -> BaseRow {
+        baseRow(name: name, folder: folder, path: folder + "/" + name + ".md", text: "---\n" + front + "\n---\n" + body, mtime: .distantPast, ctime: .distantPast)
+    }
+    let brows = [
+        brow("Acme", "Category:\n  - \"[[Deals]]\"\nValue: 500\nStage: Draft\nProposed: 2026-11-20\nClosed:"),
+        brow("Globex", "Category: \"[[Deals|deal]]\"\nValue: 1200\nStage: Sent\nProposed: 2026-11-28"),
+        brow("Initech", "Category:\n  - \"[[Deals]]\"\nValue: 80\nStage: Draft"),
+        brow("Umbrella", "Category:\n  - \"[[Deals]]\"\nValue: 300\nClosed: 2026-10-01\ntags:\n  - deal/big"),
+        brow("Deal template", "Category:\n  - \"[[Deals]]\""),
+        brow("Unrelated", "Category:\n  - \"[[Ideas]]\"\nValue: 9", "- text #deal"),
+    ]
+    let bnow = parseBaseDate("2026-11-30 15:00") ?? Date()
+    let bfile = parseBase(baseText)
+    let open = runBase(bfile, view: 0, rows: brows, now: bnow)
+    func flat(_ t: BaseTable) -> String { t.groups.map { ($0.title ?? "-") + ": " + $0.lines.map { $0.cells.joined(separator: "|") }.joined(separator: "; ") }.joined(separator: " / ") }
+    check("base views", bfile.views.map { $0.name + ":" + $0.type }.joined(separator: ","), "Open:table,Closed:cards")
+    check("base open view", flat(open), "Draft: Acme|500|10; Initech|80| / Sent: Globex|1200|2")
+    check("base column titles", open.columns.map { "\($0.title)=\(Int($0.width))" }.joined(separator: ","), "Name=320,Value ($/mo)=90,Days open=150")
+    check("base summary", open.summaries.joined(separator: ","), "Value ($/mo): sum 1780")
+    check("base closed view", flat(runBase(bfile, view: 1, rows: brows, now: bnow)), "-: Umbrella|Big")
+    func bexpr(_ source: String, _ row: BaseRow) -> String {
+        parseBaseExpr(source).map { evalBase($0, BaseContext(row: row, formulas: [:], now: bnow)).shown } ?? "unread"
+    }
+    check("base list equals", bexpr("Category == [\"[[Deals]]\"]", brows[0]), "✓")
+    check("base folder", bexpr("file.folder == \"Deals\" && file.inFolder(\"Deals\")", brows[0]), "✓")
+    check("base inline tag", bexpr("file.tags.contains(\"deal\")", brows[5]), "✓")
+    check("base nested tag", bexpr("file.hasTag(\"deal\")", brows[3]), "✓")
+    check("base has property", bexpr("file.hasProperty(\"value\") && !file.hasProperty(\"Nope\")", brows[0]), "✓")
+    check("base arithmetic", bexpr("(Value * 2 + 1).toString() + \"x\"", brows[0]), "1001x")
+    check("base date parts", bexpr("Proposed.year + Proposed.month", brows[0]), "2037")
+    check("base unreadable filter", bexpr("Value >>> 2", brows[0]), "unread")
+    check("base link parts", baseLinkParts("1. Bases/Proposals Pipeline.base#Open").map { $0.name + "|" + ($0.view ?? "") } ?? "nil", "Proposals Pipeline|Open")
+    check("base link is not a note", baseLinkParts("Knowledge Base") == nil ? "nil" : "base", "nil")
+    check("yaml top-level filter text", flat(runBase(parseBase("filters: file.folder == \"Other\"\nviews:\n  - type: table\n    name: T\n"), view: 0, rows: brows + [brow("Solo", "a: 1", folder: "Other")], now: bnow)), "-: Solo")
+    func sideT(_ t: String) -> String { sidePanelTarget(t).map { $0.name + "|" + ($0.blockId ?? "") } ?? "nil" }
+    check("side panel note", sideT("Other note"), "Other note|")
+    check("side panel note in folder", sideT("5. Notes/Other note"), "Other note|")
+    check("side panel block", sideT("Test note#^call1"), "Test note|call1")
+    check("side panel heading", sideT("Test note#A heading"), "Test note|")
+    check("side panel heading with colon", sideT("Test note#Plan: next"), "Test note|")
+    check("side panel web link", sideT("https://example.com/a#b"), "nil")
+    check("side panel tasks view", sideT("tasks:"), "nil")
+    check("side panel tag", sideT("tag:meeting"), "nil")
+    check("side panel journal", sideT(""), "nil")
+    check("side panel block in this note", sideT("#^call1"), "nil")
+    let ticks = "---\nA: 1\n---\n- [ ] one\n\t- [ ] two ^b1\n```\n- [ ] one\n```\n- [ ] one\n- [x] done\n"
+    check("tick first match only", setTaskMark(ticks, raw: "- [ ] one", mark: "x") ?? "nil",
+          "---\nA: 1\n---\n- [x] one\n\t- [ ] two ^b1\n```\n- [ ] one\n```\n- [ ] one\n- [x] done\n")
+    check("tick nested keeps indent and id", setTaskMark(ticks, raw: "- [ ] two ^b1", mark: "x") ?? "nil",
+          "---\nA: 1\n---\n- [ ] one\n\t- [x] two ^b1\n```\n- [ ] one\n```\n- [ ] one\n- [x] done\n")
+    check("untick", setTaskMark(ticks, raw: "- [x] done", mark: " ") ?? "nil",
+          "---\nA: 1\n---\n- [ ] one\n\t- [ ] two ^b1\n```\n- [ ] one\n```\n- [ ] one\n- [ ] done\n")
+    check("tick missing line", setTaskMark(ticks, raw: "- [ ] gone", mark: "x") ?? "nil", "nil")
+    check("tick a plain bullet", setTaskMark("- plain", raw: "- plain", mark: "x") ?? "nil", "nil")
+    func seg(_ t: String) -> String { let s = propSegment(t); return "\(s.start)|\(s.query)" }
+    check("prop segment empty", seg(""), "0|")
+    check("prop segment plain", seg("Pers"), "0|Pers")
+    check("prop segment after a link", seg("[[Meeting]], per"), "13|per")
+    check("prop segment open link", seg("[[Meeting]], [[Pers"), "13|Pers")
+    check("prop segment comma inside a link", seg("[[A, B]], [[C, d"), "10|C, d")
+    check("prop segment trailing comma", seg("[[Meeting]], "), "13|")
+    check("linkified", linkified(["Meeting", "[[Deals]]"]).joined(separator: "|"), "[[Meeting]]|[[Deals]]")
     print(failed == 0 ? "selftest: all checks passed" : "selftest: \(failed) failed")
     return failed == 0
 }

@@ -20,6 +20,7 @@ Native macOS outliner (Swift, AppKit, TextKit 1) that edits an Obsidian vault in
 ## TextKit lessons already paid for
 
 - Hidden characters use the `.null` glyph property in `shouldGenerateGlyphs`. Null glyphs at the very start of a paragraph are attached to the previous line fragment, which makes the paragraph lay out as a continuation line. So: never hide leading indentation with null glyphs (zoom uses tab stops instead), and measure a line from its first shown character.
+- Because of the same attachment, the paragraph spacing after a line is never asked for when the next line starts with hidden marks (a heading, a divider). Extra room under a line (query results) is therefore added to its fragment height in `shouldSetLineFragmentRect`, not through `paragraphSpacing`.
 - A collapsed block hides its nested lines by nulling their glyphs but keeping their line breaks, then giving those lines zero height in `shouldSetLineFragmentRect`. A line counts as hidden when its line break carries `.olFolded`.
 - Attribute-only changes need an explicit `invalidateGlyphs` + `invalidateLayout` (see `refreshGlyphs`).
 - Reload a table before resizing its window, or it lays out against stale rows.

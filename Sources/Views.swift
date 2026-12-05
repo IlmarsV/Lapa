@@ -382,14 +382,17 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
     var pageName = ""
     var resolve: ((String, String) -> String?)?     // (page, block id) -> block text
     var refCount: ((String, String) -> Int)?        // (page, block id) -> number of references
-    var tagFields: ((String) -> [(String, String)]?)?   // supertag -> its fields, nil when the tag has no definition
     var completions: ((String, String) -> [Completion])?   // ("link" or "tag", typed text) -> suggestions
     var runQuery: ((String) -> QueryResult)?               // the text inside {{query …}} -> its results
+    private var hasQueries = false                         // some line carries live results, so line heights need checking
     var onOpenBlock: ((String, String) -> Void)?           // (note name, line) to jump to
+    var onPasteFiles: (([URL]) -> Bool)?                   // files copied in Finder; true when they were attached
+    var onPastePicture: ((Data, String) -> Bool)?          // picture data and its file extension; true when it was stored
     var baseLevel = 0                               // indent levels hidden while zoomed into a block
     var onZoomIn: ((Int) -> Void)?
     var onZoomOut: (() -> Void)?
     var onFoldChange: (() -> Void)?
+    var foldsReadOnly = false       // a read-only list (references) whose bullets still collapse on a click
     private var lastCaret = 0
     private var activeRange: NSRange?               // the line(s) being edited, where raw markdown shows
     private var completion: (kind: String, start: Int)?
@@ -620,7 +623,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
         ("idea", "Idea marker [I]", false), ("question", "Question marker [?]", false), ("reminder", "Reminder marker [*]", false),
         ("today", "Link to today", false), ("tomorrow", "Link to tomorrow", false), ("yesterday", "Link to yesterday", false),
         ("time", "Current time", false),
-        ("link", "Link to a note", false), ("ref", "Reference a block", false), ("tag", "Tag or supertag", false),
+        ("link", "Link to a note", false), ("ref", "Reference a block", false), ("tag", "Tag", false),
         ("query", "Live list of matching blocks", false),
         ("h1", "Large heading", false), ("h2", "Medium heading", false), ("h3", "Small heading", false),
         ("callout", "Callout box", true), ("quote", "Quote", true), ("code", "Code block", true), ("divider", "Horizontal rule", true),
@@ -742,7 +745,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
         } else {
             apply(Edit(range: range, text: item.insert, select: NSRange(location: c.start + length, length: 0)))
             accepting = false
-            insertText(" ", replacementRange: selectedRange())     // also adds the supertag's fields
+            insertText(" ", replacementRange: selectedRange())
         }
         completion = nil
     }
@@ -802,14 +805,6 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
             ts.addAttributes([.olRef: 1, .olRefText: shown], range: NSRange(location: r.location, length: 1))
             ts.addAttribute(.olRef, value: 2, range: NSRange(location: r.location + 1, length: r.length - 1))
         }
-        if let fields = tagFields {
-            for m in RX.tag.matches(in: ts.string, range: full) {
-                let name = String(s.substring(with: m.range).dropFirst()).lowercased()
-                let isSuper = fields(name) != nil
-                if isSuper { ts.addAttribute(.backgroundColor, value: Theme.link.withAlphaComponent(0.13), range: m.range) }
-                else { ts.removeAttribute(.backgroundColor, range: m.range) }
-            }
-        }
         guard let count = refCount else { return }
         for m in rx("(?m)[ \\t]\\^([A-Za-z0-9-]+)[ \\t]*$").matches(in: ts.string, range: full) {
             let id = s.substring(with: m.range(at: 1))
@@ -835,19 +830,20 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
     func applyQueries(_ range: NSRange) {
         guard let ts = textStorage, ts.length > 0, let run = runQuery else { return }
         let s = ts.string as NSString
-        guard s.range(of: "{{query").location != NSNotFound else { return }
+        hasQueries = s.range(of: "{{query").location != NSNotFound || s.range(of: ".base").location != NSNotFound
+        guard hasQueries else { return }
         let loc = min(range.location, s.length)
         let full = s.lineRange(for: NSRange(location: loc, length: min(range.length, s.length - loc)))
         guard full.length > 0 else { return }
         ts.removeAttribute(.olQuery, range: full)
         for m in RX.query.matches(in: ts.string, range: full) {
             let result = run(s.substring(with: m.range(at: 1)))
-            let line = s.lineRange(for: m.range)
-            let old = (ts.attribute(.paragraphStyle, at: line.location, effectiveRange: nil) as? NSParagraphStyle) ?? NSParagraphStyle.default
-            let ps = old.mutableCopy() as! NSMutableParagraphStyle
-            ps.paragraphSpacing = 5 + result.height
-            ts.addAttribute(.paragraphStyle, value: ps, range: line)
             ts.addAttributes([.olQuery: result, .foregroundColor: Theme.muted, .font: Theme.small], range: m.range)
+        }
+        // An embedded base lists its notes under the line the same way; the link itself still opens the full table.
+        for m in RX.baseEmbed.matches(in: ts.string, range: full) {
+            let result = run("base:" + s.substring(with: m.range(at: 1)))
+            ts.addAttribute(.olQuery, value: result, range: m.range)
         }
     }
 
@@ -923,18 +919,28 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
         guard let ts = layoutManager.textStorage else { return 0 }
         let str = ts.string as NSString
         var changed: [NSLayoutManager.GlyphProperty]?
+        var run = NSRange(location: 0, length: 0)        // the attributes are looked up once per run, not once per glyph
+        var folded = false, hidden = false
+        var role: Int?
+        let live = Theme.livePreview
+        let active = activeRange ?? NSRange(location: NSNotFound, length: 0)
         for i in 0..<glyphRange.length {
             let c = charIndexes[i]
             guard c < ts.length else { continue }
-            let all = ts.attributes(at: c, effectiveRange: nil)
+            if !NSLocationInRange(c, run) {
+                let all = ts.attributes(at: c, effectiveRange: &run)
+                folded = all[.olFolded] != nil
+                role = all[.olRef] as? Int
+                hidden = all[.olHidden] != nil
+            }
             var property: NSLayoutManager.GlyphProperty?
-            if all[.olFolded] != nil {
+            if folded {
                 // Collapsed lines keep their line breaks and are given no height instead.
                 let ch = str.character(at: c)
                 if ch != 10 && ch != 13 { property = .null }
-            } else if let role = all[.olRef] as? Int {
+            } else if let role = role {
                 property = role == 1 ? .controlCharacter : .null
-            } else if Theme.livePreview, all[.olHidden] != nil, !(activeRange.map { NSLocationInRange(c, $0) } ?? false) {
+            } else if live, hidden, !NSLocationInRange(c, active) {
                 property = .null
             }
             guard let p = property else { continue }
@@ -951,10 +957,32 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
                        in textContainer: NSTextContainer, forGlyphRange glyphRange: NSRange) -> Bool {
         guard let ts = layoutManager.textStorage, glyphRange.length > 0 else { return false }
         let c = layoutManager.characterIndexForGlyph(at: glyphRange.location)
-        guard c < ts.length, ts.attribute(.olFolded, at: c, effectiveRange: nil) != nil else { return false }
-        lineFragmentRect.pointee.size.height = 0
-        lineFragmentUsedRect.pointee.size.height = 0
-        baselineOffset.pointee = 0
+        guard c < ts.length else { return false }
+        if ts.attribute(.olFolded, at: c, effectiveRange: nil) != nil {
+            lineFragmentRect.pointee.size.height = 0
+            lineFragmentUsedRect.pointee.size.height = 0
+            baselineOffset.pointee = 0
+            return true
+        }
+        // Room for a query's results under the last line of its paragraph. Paragraph spacing cannot carry this:
+        // when the next line starts with hidden marks (a heading, a divider) it is laid out on the end of this
+        // fragment, and the spacing after this paragraph is then never asked for.
+        guard hasQueries else { return false }
+        let chars = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+        let s = ts.string as NSString
+        var extra: CGFloat = 0
+        var p = chars.location
+        while p < NSMaxRange(chars), p < s.length {
+            let line = s.lineRange(for: NSRange(location: p, length: 0))
+            if NSLocationInRange(NSMaxRange(line) - 1, chars) {
+                ts.enumerateAttribute(.olQuery, in: line) { value, _, _ in
+                    if let result = value as? QueryResult { extra += result.height }
+                }
+            }
+            p = NSMaxRange(line)
+        }
+        guard extra > 0 else { return false }
+        lineFragmentRect.pointee.size.height += extra
         return true
     }
 
@@ -1071,40 +1099,29 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
         showFindIndicator(for: info.content)
     }
 
-    func apply(_ e: Edit) {
+    /// `scroll: false` is for an edit made by clicking somewhere other than the caret (a checkbox),
+    /// which must leave the view where the click happened.
+    func apply(_ e: Edit, scroll: Bool = true) {
         guard shouldChangeText(in: e.range, replacementString: e.text) else { return }
         textStorage?.replaceCharacters(in: e.range, with: e.text)
         didChangeText()
         setSelectedRange(e.select)
-        scrollRangeToVisible(e.select)
+        if scroll { scrollRangeToVisible(e.select) }
     }
 
-    /// When the caret sits right after a supertag, adds that tag's fields under the block.
+    /// Ticks or unticks the checkbox drawn at this character. The caret and the scroll position stay put.
     @discardableResult
-    func expandTag(afterSpace: Bool) -> Bool {
-        guard isEditable, let lookup = tagFields else { return false }
-        let s = string as NSString
-        let sel = selectedRange()
-        guard sel.length == 0 else { return false }
-        let li = lineInfo(s, sel.location)
-        let upto = sel.location - (afterSpace ? 1 : 0)
-        guard li.isItem, upto > li.content.location, upto <= NSMaxRange(li.content) else { return false }
-        let before = s.substring(with: NSRange(location: li.content.location, length: upto - li.content.location))
-        guard let m = RX.tagAtEnd.firstMatch(in: before, range: NSRange(location: 0, length: (before as NSString).length)),
-              let fields = lookup((before as NSString).substring(with: m.range(at: 1)).lowercased()), !fields.isEmpty,
-              let ins = fieldInsertion(s, item: li, fields: fields) else { return false }
-        apply(Edit(range: NSRange(location: ins.at, length: 0), text: ins.text,
-                   select: afterSpace ? sel : NSRange(location: ins.caret, length: 0)))
+    func toggleTask(at i: Int) -> Bool {
+        var r = NSRange()
+        guard isEditable, let ts = textStorage, i < ts.length,
+              ts.attribute(.olTask, at: i, effectiveRange: &r) != nil, r.length == 3 else { return false }
+        let mark = (ts.string as NSString).substring(with: NSRange(location: r.location + 1, length: 1))
+        guard mark == " " || mark.lowercased() == "x" else { return false }
+        apply(Edit(range: r, text: mark == " " ? "[x]" : "[ ]", select: selectedRange()), scroll: false)
         return true
     }
 
-    override func insertText(_ string: Any, replacementRange: NSRange) {
-        super.insertText(string, replacementRange: replacementRange)
-        if (string as? String) == " " { expandTag(afterSpace: true) }
-    }
-
     override func insertNewline(_ sender: Any?) {
-        if expandTag(afterSpace: false) { return }
         // Enter at the end of a collapsed block starts its next sibling, not a hidden child.
         let s = string as NSString
         let sel = selectedRange()
@@ -1153,6 +1170,21 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
         return lm.characterIndexForGlyph(at: g)
     }
 
+    /// Pasting a picture or a copied file stores it in the attachments folder and embeds it; text pastes as before.
+    override func paste(_ sender: Any?) {
+        let board = NSPasteboard.general
+        if isEditable {
+            if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty,
+               onPasteFiles?(urls) == true { return }
+            if board.string(forType: .string) == nil {
+                if let png = board.data(forType: .png), onPastePicture?(png, "png") == true { return }
+                if let tiff = board.data(forType: .tiff), let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]),
+                   onPastePicture?(png, "png") == true { return }
+            }
+        }
+        super.paste(sender)
+    }
+
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         if let ts = textStorage, ts.length > 0,
@@ -1166,19 +1198,11 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
                 onLink?(target)
                 return
             }
-            if isEditable, ts.attribute(.olBullet, at: i, effectiveRange: nil) != nil {
-                if event.modifierFlags.contains(.command) { onZoomIn?(i) } else { setFold(at: i, folded: nil) }
+            if isEditable || foldsReadOnly, ts.attribute(.olBullet, at: i, effectiveRange: nil) != nil {
+                if event.modifierFlags.contains(.command), isEditable { onZoomIn?(i) } else { setFold(at: i, folded: nil) }
                 return
             }
-            var r = NSRange()
-            if isEditable, ts.attribute(.olTask, at: i, effectiveRange: &r) != nil, r.length == 3 {
-                let mark = (ts.string as NSString).substring(with: NSRange(location: r.location + 1, length: 1))
-                if mark == " " || mark.lowercased() == "x" {
-                    let caret = selectedRange()
-                    apply(Edit(range: r, text: mark == " " ? "[x]" : "[ ]", select: caret))
-                    return
-                }
-            }
+            if toggleTask(at: i) { return }
         }
         super.mouseDown(with: event)
     }
@@ -1262,6 +1286,17 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
             }
             Theme.muted.setFill()
             NSBezierPath(ovalIn: NSRect(x: item.rect.minX + 3, y: item.rect.midY - 2, width: 4, height: 4)).fill()
+            if row.noteFirst {
+                let nameAttrs: [NSAttributedString.Key: Any] = [.font: Theme.small, .foregroundColor: Theme.link]
+                (row.note as NSString).draw(at: NSPoint(x: item.rect.minX + 16, y: item.rect.minY + 2), withAttributes: nameAttrs)
+                let nameWidth = (row.note as NSString).size(withAttributes: nameAttrs).width
+                var rest = row.text
+                let room = max(40, item.rect.width - nameWidth - 44)
+                while rest.count > 8, (rest as NSString).size(withAttributes: textAttrs).width > room { rest = String(rest.dropLast(4)) + "…" }
+                (rest as NSString).draw(at: NSPoint(x: item.rect.minX + 16 + nameWidth + 14, y: item.rect.minY + 2),
+                                        withAttributes: [.font: Theme.small, .foregroundColor: Theme.muted])
+                continue
+            }
             let noteAttrs: [NSAttributedString.Key: Any] = [.font: Theme.named(bold: false, size: 11), .foregroundColor: Theme.link]
             let noteWidth = min(220, (row.note as NSString).size(withAttributes: noteAttrs).width)
             let room = max(60, item.rect.width - noteWidth - 40)
@@ -1343,14 +1378,37 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
 
 // MARK: - Page properties
 
-final class PropsView: NSView {
+/// A property's value field. It says when it takes the keyboard, so suggestions can open before anything is typed.
+final class PropField: NSTextField {
+    var onFocus: (() -> Void)?
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { DispatchQueue.main.async { [weak self] in self?.onFocus?() } }
+        return ok
+    }
+}
+
+final class PropsView: NSView, NSTextFieldDelegate {
     override var isFlipped: Bool { true }
+    var suggest: ((Prop, String, Set<String>) -> [Completion])?     // property, typed part, values already in the field
+    var isLinkProp: ((Prop) -> Bool)?
+    var isDateProp: ((Prop) -> Bool)?
+    var suggestNames: ((String, [String]) -> [Completion])?         // typed part, names this note already has
+    private static let nameTag = -1                                 // the "Add property" name field
+    private var datePopover: NSPopover?
+    private var dateRow = 0
+    private var arrowed = false                 // the list was moved through with the arrow keys
     var props: [Prop] = [] { didSet { stale = true } }
     var collapsible = false
     var collapsed = false
     var checkboxKeys: Set<String> = []
     var onSet: ((Prop, String) -> Void)?
+    var onAdd: ((String) -> Bool)?              // a new property's name; false when it was refused
+    var onRename: ((Prop, String) -> Bool)?
+    var onRemove: ((Prop) -> Void)?
     var onResize: (() -> Void)?
+    private var adding = false                  // the name field for a new property is showing
+    private var focusKey: String?               // put the caret in this property's value after the next layout
     private var stale = true
     private var builtWidth: CGFloat = 0
     private var builtHeight: CGFloat = 0
@@ -1362,7 +1420,7 @@ final class PropsView: NSView {
         subviews.forEach { $0.removeFromSuperview() }
         var y: CGFloat = 0
         defer { builtHeight = y }
-        guard !props.isEmpty else { return 0 }
+        guard !(props.isEmpty && collapsible) else { return 0 }
         if collapsible {
             let b = NSButton(title: (collapsed ? "▸" : "▾") + "  Properties (\(props.count))", target: self, action: #selector(toggle))
             b.isBordered = false
@@ -1375,14 +1433,39 @@ final class PropsView: NSView {
             if collapsed { return y }
         }
         for (i, p) in props.enumerated() {
-            let key = NSTextField(labelWithString: p.key)
+            let key = NSTextField(string: p.key)        // the name can be edited too: that renames the property
             key.font = Theme.small
             key.textColor = Theme.muted
+            key.isBordered = false
+            key.drawsBackground = false
+            key.focusRingType = .none
             key.lineBreakMode = .byTruncatingTail
+            key.toolTip = "Click to rename this property"
+            key.tag = i
+            key.target = self
+            key.action = #selector(renamed(_:))
             let keyW = min(170, (width * 0.36).rounded())      // narrower in the side panel
-            key.frame = NSRect(x: 6, y: y + 3, width: keyW, height: 20)
+            key.frame = NSRect(x: 4, y: y + 2, width: keyW, height: 22)
             addSubview(key)
-            let frame = NSRect(x: keyW + 14, y: y + 2, width: max(60, width - keyW - 14), height: 22)
+            let remove = NSButton(title: "×", target: self, action: #selector(removed(_:)))
+            remove.isBordered = false
+            remove.font = Theme.small
+            remove.contentTintColor = Theme.faint
+            remove.toolTip = "Remove this property"
+            remove.tag = i
+            remove.frame = NSRect(x: width - 20, y: y + 2, width: 20, height: 22)
+            addSubview(remove)
+            let dated = p.editable && (isDateProp?(p) ?? false)
+            let frame = NSRect(x: keyW + 14, y: y + 2, width: max(60, width - keyW - (dated ? 62 : 38)), height: 22)
+            if dated, let image = NSImage(systemSymbolName: "calendar", accessibilityDescription: "Pick a date") {
+                let pick = NSButton(image: image, target: self, action: #selector(pickDate(_:)))
+                pick.isBordered = false
+                pick.contentTintColor = Theme.faint
+                pick.toolTip = "Pick a date"
+                pick.tag = i
+                pick.frame = NSRect(x: width - 44, y: y + 2, width: 22, height: 22)
+                addSubview(pick)
+            }
             let lower = p.value.lowercased()
             if p.list == nil && p.editable && (checkboxKeys.contains(p.key) || lower == "true" || lower == "false") {
                 let box = NSButton(checkboxWithTitle: "", target: self, action: #selector(ticked(_:)))
@@ -1391,24 +1474,151 @@ final class PropsView: NSView {
                 box.frame = NSRect(x: keyW + 14, y: y + 2, width: 24, height: 22)
                 addSubview(box)
             } else {
-                let field = NSTextField(string: PropsView.display(p))
+                let field = PropField(string: PropsView.display(p))
                 field.font = Theme.small
+                field.delegate = self
+                field.onFocus = { [weak self, weak field] in if let f = field, f.stringValue.isEmpty { self?.refreshSuggestions(f) } }
                 if p.list != nil { field.textColor = Theme.link }
                 field.isBordered = false
                 field.drawsBackground = false
                 field.focusRingType = .none
                 field.isEditable = p.editable || p.list != nil
-                field.placeholderString = "Empty"
+                field.placeholderString = dated ? "Empty — type a day (tomorrow, 15 dec) or pick one" : "Empty"
+                if dated { field.toolTip = p.value.isEmpty ? nil : friendlyDay(p.value) }
                 field.lineBreakMode = .byTruncatingTail
                 field.tag = i
                 field.target = self
                 field.action = #selector(edited(_:))
                 field.frame = frame
                 addSubview(field)
+                if p.key == focusKey {
+                    focusKey = nil
+                    DispatchQueue.main.async { [weak field] in field?.window?.makeFirstResponder(field) }
+                }
             }
             y += 26
         }
+        if adding {
+            let name = PropField(string: "")
+            name.font = Theme.small
+            name.tag = PropsView.nameTag
+            name.delegate = self
+            name.onFocus = { [weak self, weak name] in if let f = name { self?.refreshSuggestions(f) } }
+            name.placeholderString = "Pick a property or type a new name"
+            name.focusRingType = .none
+            name.target = self
+            name.action = #selector(named(_:))
+            name.frame = NSRect(x: 4, y: y + 2, width: min(240, width - 8), height: 22)
+            addSubview(name)
+            DispatchQueue.main.async { [weak name] in name?.window?.makeFirstResponder(name) }
+        } else {
+            let add = NSButton(title: "+  Add property", target: self, action: #selector(startAdding))
+            add.isBordered = false
+            add.font = Theme.small
+            add.contentTintColor = Theme.faint
+            add.alignment = .left
+            add.frame = NSRect(x: 2, y: y + 2, width: 140, height: 22)
+            addSubview(add)
+        }
+        y += 26
         return y
+    }
+
+    @objc private func startAdding() {
+        adding = true
+        stale = true
+        onResize?()
+    }
+
+    /// Test hook: clicks "Add property", types, and presses Return. Returns what the list offered.
+    func nameTest(typed: String) -> [String] {
+        startAdding()
+        _ = layout(width: builtWidth)
+        guard let field = subviews.compactMap({ $0 as? PropField }).first(where: { $0.tag == PropsView.nameTag }),
+              field.window?.makeFirstResponder(field) == true, let editor = field.currentEditor() as? NSTextView else { return ["(no name field)"] }
+        editor.string = typed
+        field.stringValue = typed
+        refreshSuggestions(field)
+        let popup = CompletionPopup.shared
+        let shown = popup.isVisible(for: field) ? popup.items.map { $0.title + " (" + $0.detail + ")" } : ["(popup closed)"]
+        _ = control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        named(field)
+        return shown
+    }
+
+    @objc private func named(_ sender: NSTextField) {
+        CompletionPopup.shared.hide()
+        let name = sender.stringValue.trimmingCharacters(in: .whitespaces)
+        adding = false
+        stale = true
+        if !name.isEmpty {
+            focusKey = name
+            if onAdd?(name) != true { focusKey = nil; NSSound.beep() }
+        }
+        onResize?()
+    }
+
+    @objc private func renamed(_ sender: NSTextField) {
+        guard sender.tag < props.count else { return }
+        let old = props[sender.tag]
+        let name = sender.stringValue.trimmingCharacters(in: .whitespaces)
+        guard name != old.key else { return }
+        if name.isEmpty || onRename?(old, name) != true {       // refused (taken or not a usable name): put the old name back
+            sender.stringValue = old.key
+            NSSound.beep()
+        }
+    }
+
+    @objc private func removed(_ sender: NSButton) {
+        guard sender.tag < props.count else { return }
+        let p = props[sender.tag]
+        if !PropsView.display(p).isEmpty {      // a value would be lost: ask first
+            let alert = NSAlert()
+            alert.messageText = "Remove “\(p.key)” from this note?"
+            alert.informativeText = "Its value, “\(PropsView.display(p))”, is removed with it."
+            alert.addButton(withTitle: "Remove")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        onRemove?(p)
+    }
+
+    /// Opens a small calendar next to a date property. A click on a day writes it.
+    @objc private func pickDate(_ sender: NSButton) {
+        guard sender.tag < props.count else { return }
+        dateRow = sender.tag
+        let picker = NSDatePicker()
+        picker.datePickerStyle = .clockAndCalendar
+        picker.datePickerElements = .yearMonthDay
+        picker.isBordered = false
+        picker.drawsBackground = false
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        picker.dateValue = f.date(from: String(props[sender.tag].value.prefix(10))) ?? Date()
+        picker.target = self
+        picker.action = #selector(datePicked(_:))
+        picker.sizeToFit()
+        let holder = NSViewController()
+        holder.view = NSView(frame: NSRect(x: 0, y: 0, width: picker.frame.width + 20, height: picker.frame.height + 20))
+        picker.setFrameOrigin(NSPoint(x: 10, y: 10))
+        holder.view.addSubview(picker)
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.contentViewController = holder
+        pop.contentSize = holder.view.frame.size
+        datePopover = pop
+        pop.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
+
+    @objc private func datePicked(_ sender: NSDatePicker) {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        datePopover?.close()
+        datePopover = nil
+        guard dateRow < props.count else { return }
+        onSet?(props[dateRow], f.string(from: sender.dateValue))
     }
 
     @objc private func toggle() {
@@ -1424,8 +1634,100 @@ final class PropsView: NSView {
 
     static func display(_ p: Prop) -> String { p.list?.joined(separator: ", ") ?? p.value }
 
+    // MARK: Suggestions for a value
+
+    /// Test hook: clicks into a property, types, and presses Return. Returns what the list offered.
+    func typeTest(key: String, typed: String) -> [String] {
+        guard let field = subviews.compactMap({ $0 as? PropField }).first(where: { $0.tag >= 0 && $0.tag < props.count && props[$0.tag].key == key }),
+              field.window?.makeFirstResponder(field) == true, let editor = field.currentEditor() as? NSTextView else { return ["(no such field)"] }
+        editor.string = field.stringValue + typed
+        field.stringValue = editor.string
+        refreshSuggestions(field)
+        let popup = CompletionPopup.shared
+        let shown = popup.isVisible(for: field) ? popup.items.map { $0.title + " → " + $0.insert } : ["(popup closed)"]
+        if !control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))) { edited(field) }
+        return shown
+    }
+
+    /// Opens the list under a value field with what fits the part being typed; closes it when nothing fits.
+    func refreshSuggestions(_ field: NSTextField) {
+        let popup = CompletionPopup.shared
+        if field.tag == PropsView.nameTag {
+            let items = suggestNames?(field.stringValue, props.map { $0.key }) ?? []
+            guard !items.isEmpty, let window = field.window, field.currentEditor() != nil else { popup.hide(); return }
+            arrowed = false
+            let box = window.convertToScreen(field.convert(field.bounds, to: nil))
+            popup.show(items, at: NSRect(x: box.minX + 10, y: box.minY, width: 1, height: box.height), owner: field) { [weak self, weak field] item in
+                guard let self = self, let f = field else { return }
+                self.accept(item, in: f)
+                self.named(f)           // a clicked name is added at once
+            }
+            return
+        }
+        guard field.tag >= 0, field.tag < props.count, field.isEditable, let window = field.window, field.currentEditor() != nil else { popup.hide(); return }
+        let typed = field.stringValue
+        let seg = propSegment(typed)
+        let before = (typed as NSString).substring(to: seg.start)
+        let taken = Set(listValues(before).values.map { $0.replacingOccurrences(of: "[[", with: "").replacingOccurrences(of: "]]", with: "").lowercased() })
+        let items = suggest?(props[field.tag], seg.query, taken) ?? []
+        guard !items.isEmpty else { popup.hide(); return }
+        arrowed = false
+        let box = window.convertToScreen(field.convert(field.bounds, to: nil))
+        popup.show(items, at: NSRect(x: box.minX + 10, y: box.minY, width: 1, height: box.height), owner: field) { [weak self, weak field] item in
+            guard let self = self, let f = field else { return }
+            self.accept(item, in: f)
+            if f.tag < self.props.count, self.isDateProp?(self.props[f.tag]) ?? false { self.edited(f) }      // a clicked day is saved at once
+        }
+    }
+
+    /// Puts the chosen value in place of the part being typed. Values before it stay.
+    func accept(_ item: Completion, in field: NSTextField) {
+        let typed = field.stringValue
+        let new = field.tag == PropsView.nameTag ? item.insert : (typed as NSString).substring(to: propSegment(typed).start) + item.insert
+        field.stringValue = new
+        if let editor = field.currentEditor() {
+            editor.string = new
+            editor.selectedRange = NSRange(location: (new as NSString).length, length: 0)
+        }
+        CompletionPopup.shared.hide()
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        if let field = obj.object as? PropField { refreshSuggestions(field) }
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        if let field = obj.object as? PropField, CompletionPopup.shared.isVisible(for: field) { CompletionPopup.shared.hide() }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        let popup = CompletionPopup.shared
+        guard let field = control as? PropField, popup.isVisible(for: field) else { return false }
+        switch commandSelector {
+        case #selector(NSResponder.moveDown(_:)): popup.move(1); arrowed = true; return true
+        case #selector(NSResponder.moveUp(_:)): popup.move(-1); arrowed = true; return true
+        case #selector(NSResponder.cancelOperation(_:)): popup.hide(); return true
+        case #selector(NSResponder.insertTab(_:)):
+            if let item = popup.selected { accept(item, in: field) }
+            return true
+        case #selector(NSResponder.insertNewline(_:)):
+            // Return takes the suggestion for a property of links (or after the arrow keys), then saves as usual.
+            // For free text it saves exactly what was typed.
+            if field.tag == PropsView.nameTag {     // the first choice is an existing name whenever one fits
+                if let item = popup.selected, arrowed || !field.stringValue.trimmingCharacters(in: .whitespaces).isEmpty { accept(item, in: field) } else { popup.hide() }
+                return false
+            }
+            let linky = field.tag < props.count && (isLinkProp?(props[field.tag]) ?? false)
+            let dated = field.tag < props.count && (isDateProp?(props[field.tag]) ?? false)
+            let typedSomething = !propSegment(field.stringValue).query.isEmpty
+            if ((linky || dated) && typedSomething) || arrowed, let item = popup.selected { accept(item, in: field) } else { popup.hide() }
+            return false
+        default: return false
+        }
+    }
+
     @objc private func edited(_ sender: NSTextField) {
-        guard sender.tag < props.count, sender.stringValue != PropsView.display(props[sender.tag]) else { return }
+        guard sender.tag >= 0, sender.tag < props.count, sender.stringValue != PropsView.display(props[sender.tag]) else { return }
         onSet?(props[sender.tag], sender.stringValue)
     }
 }
@@ -1437,6 +1739,7 @@ final class QueryRow: NSObject {
     let text: String
     let note: String
     let raw: String
+    var noteFirst = false       // a base row: the note's name leads, its column values follow
     init(text: String, note: String, raw: String) {
         self.text = text
         self.note = note
