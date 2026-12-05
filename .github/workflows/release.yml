@@ -49,8 +49,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The checkout does not bring the tag's own message, so fetch it: its first line is the title, the rest the notes.
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          TITLE="$(git tag -l --format='%(contents:subject)' "$GITHUB_REF_NAME")"
+          git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" > notes.md
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "Lapa-$VERSION.zip" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" "Lapa-$VERSION.zip" --title "Lapa $VERSION" --prerelease --notes-from-tag
+            gh release create "$GITHUB_REF_NAME" "Lapa-$VERSION.zip" --title "${TITLE:-Lapa $VERSION}" --prerelease --notes-file notes.md
           fi
