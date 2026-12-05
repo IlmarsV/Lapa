@@ -12,9 +12,9 @@ A note, with the sidebar and the toolbar:
 
 ![A note open in Lapa, with the sidebar on the left and the toolbar on top](docs/screenshots/note.png)
 
-A second note open in the side panel:
+A daily note, with the meeting note created that day open beside it in the side panel. New notes are linked from the day they were made, under "Todays notes":
 
-![Two notes side by side](docs/screenshots/side-panel.png)
+![A daily note with a meeting note in the side panel](docs/screenshots/side-panel.png)
 
 A daily note in the journal, with block properties, tasks and a block reference:
 

@@ -3,3 +3,5 @@ Sleep:
 Energy:
 ---
 - 
+
+### Todays notes
