@@ -728,6 +728,181 @@ func applyEdit(_ text: String, _ e: Edit?) -> String {
     return (text as NSString).replacingCharacters(in: e.range, with: e.text)
 }
 
+// MARK: - Obsidian bookmarks
+
+/// Obsidian's `.obsidian/bookmarks.json` is edited as text, so an entry can be added or removed
+/// without reordering or reformatting anything else in the file.
+struct Bookmark {
+    let path: String        // the note, from the vault root
+    let title: String       // the name the user gave the bookmark, or ""
+}
+
+private func jsonSkipSpace(_ s: NSString, _ i: Int) -> Int {
+    var i = i
+    while i < s.length, [32, 9, 10, 13].contains(s.character(at: i)) { i += 1 }
+    return i
+}
+
+/// The index just after the JSON value that starts at `start`.
+private func jsonValueEnd(_ s: NSString, _ start: Int) -> Int? {
+    guard start < s.length else { return nil }
+    let first = s.character(at: start)
+    if first == 34 || first == 123 || first == 91 {      // " { [
+        var depth = 0, inString = false, i = start
+        while i < s.length {
+            let c = s.character(at: i)
+            if inString {
+                if c == 92 { i += 1 } else if c == 34 { inString = false; if depth == 0 { return i + 1 } }
+            } else if c == 34 {
+                inString = true
+            } else if c == 123 || c == 91 {
+                depth += 1
+            } else if c == 125 || c == 93 {
+                depth -= 1
+                if depth == 0 { return i + 1 }
+            }
+            i += 1
+        }
+        return nil
+    }
+    var i = start
+    while i < s.length, ![44, 125, 93, 32, 9, 10, 13].contains(s.character(at: i)) { i += 1 }
+    return i > start ? i : nil
+}
+
+private func jsonArrayElements(_ s: NSString, _ open: Int) -> [NSRange]? {
+    guard open < s.length, s.character(at: open) == 91 else { return nil }
+    var out: [NSRange] = []
+    var i = jsonSkipSpace(s, open + 1)
+    while i < s.length {
+        if s.character(at: i) == 93 { return out }
+        guard let end = jsonValueEnd(s, i) else { return nil }
+        out.append(NSRange(location: i, length: end - i))
+        i = jsonSkipSpace(s, end)
+        guard i < s.length else { return nil }
+        if s.character(at: i) == 44 { i = jsonSkipSpace(s, i + 1) } else if s.character(at: i) != 93 { return nil }
+    }
+    return nil
+}
+
+private func jsonMembers(_ s: NSString, _ open: Int) -> [String: NSRange]? {
+    guard open < s.length, s.character(at: open) == 123 else { return nil }
+    var out: [String: NSRange] = [:]
+    var i = jsonSkipSpace(s, open + 1)
+    while i < s.length {
+        if s.character(at: i) == 125 { return out }
+        guard s.character(at: i) == 34, let keyEnd = jsonValueEnd(s, i),
+              let key = jsonText(s, NSRange(location: i, length: keyEnd - i)) else { return nil }
+        i = jsonSkipSpace(s, keyEnd)
+        guard i < s.length, s.character(at: i) == 58 else { return nil }
+        i = jsonSkipSpace(s, i + 1)
+        guard let end = jsonValueEnd(s, i) else { return nil }
+        out[key] = NSRange(location: i, length: end - i)
+        i = jsonSkipSpace(s, end)
+        guard i < s.length else { return nil }
+        if s.character(at: i) == 44 { i = jsonSkipSpace(s, i + 1) } else if s.character(at: i) != 125 { return nil }
+    }
+    return nil
+}
+
+private func jsonText(_ s: NSString, _ r: NSRange) -> String? {
+    guard r.length >= 2, s.character(at: r.location) == 34 else { return nil }
+    return (try? JSONSerialization.jsonObject(with: Data(s.substring(with: r).utf8), options: .fragmentsAllowed)) as? String
+}
+
+private func jsonQuoted(_ v: String) -> String {
+    let data = try? JSONSerialization.data(withJSONObject: v, options: [.fragmentsAllowed, .withoutEscapingSlashes])
+    return data.flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
+}
+
+private struct BookmarkEntry {
+    let element: NSRange        // the whole `{ … }`
+    let pathValue: NSRange      // the quoted path inside it
+    let path: String
+    let title: String
+    let whole: Bool             // the note itself, not a heading or a block in it
+}
+
+/// Every file bookmark, groups included, and where the top-level list opens. Nil when the text is not a bookmarks file.
+private func bookmarkEntries(_ s: NSString) -> (entries: [BookmarkEntry], list: Int)? {
+    guard let root = jsonMembers(s, jsonSkipSpace(s, 0)), let items = root["items"] else { return nil }
+    var out: [BookmarkEntry] = []
+    func walk(_ open: Int) -> Bool {
+        guard let elements = jsonArrayElements(s, open) else { return false }
+        for e in elements {
+            guard let m = jsonMembers(s, e.location) else { return false }
+            let type = m["type"].flatMap { jsonText(s, $0) }
+            if type == "file", let pr = m["path"], let path = jsonText(s, pr) {
+                let sub = m["subpath"].flatMap { jsonText(s, $0) } ?? ""
+                out.append(BookmarkEntry(element: e, pathValue: pr, path: path,
+                                         title: m["title"].flatMap { jsonText(s, $0) } ?? "", whole: sub.isEmpty))
+            } else if type == "group", let inner = m["items"] {
+                if !walk(inner.location) { return false }
+            }
+        }
+        return true
+    }
+    return walk(items.location) ? (out, items.location) : nil
+}
+
+/// The bookmarked notes, in Obsidian's order. Bookmarks of headings, blocks, folders and searches are left out.
+func bookmarkedNotes(_ text: String) -> [Bookmark] {
+    var seen = Set<String>()
+    return (bookmarkEntries(text as NSString)?.entries ?? []).filter { $0.whole && seen.insert($0.path).inserted }
+        .map { Bookmark(path: $0.path, title: $0.title) }
+}
+
+/// Adds a bookmark for the note at `path`, or removes it when there is one. `text` is the file as it is (nil when
+/// there is none yet). Returns the new file, or nil when the file cannot be understood and must be left alone.
+func toggleBookmark(_ text: String?, path: String, ctime: Int) -> String? {
+    func entry(_ indent: String, _ unit: String) -> String {
+        "{\n\(indent)\(unit)\"type\": \"file\",\n\(indent)\(unit)\"ctime\": \(ctime),\n\(indent)\(unit)\"path\": \(jsonQuoted(path))\n\(indent)}"
+    }
+    guard let text = text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        return "{\n  \"items\": [\n    " + entry("    ", "  ") + "\n  ]\n}"
+    }
+    let s = text as NSString
+    guard let found = bookmarkEntries(s) else { return nil }
+    let mine = found.entries.filter { $0.whole && $0.path == path }
+    if !mine.isEmpty {
+        let out = NSMutableString(string: text)
+        for e in mine.reversed() {
+            let after = jsonSkipSpace(s, NSMaxRange(e.element))
+            var before = e.element.location
+            while before > 0, [32, 9, 10, 13].contains(s.character(at: before - 1)) { before -= 1 }
+            if after < s.length, s.character(at: after) == 44 {              // not the last: the next one moves up
+                out.deleteCharacters(in: NSRange(location: e.element.location, length: jsonSkipSpace(s, after + 1) - e.element.location))
+            } else if before > 0, s.character(at: before - 1) == 44 {        // the last of several
+                out.deleteCharacters(in: NSRange(location: before - 1, length: NSMaxRange(e.element) - before + 1))
+            } else {                                                          // the only one: `[]`, as Obsidian writes it
+                out.deleteCharacters(in: NSRange(location: before, length: after - before))
+            }
+        }
+        return out as String
+    }
+    guard let top = jsonArrayElements(s, found.list) else { return nil }
+    guard let last = top.last else {
+        let close = jsonSkipSpace(s, found.list + 1)
+        return s.replacingCharacters(in: NSRange(location: found.list, length: close + 1 - found.list),
+                                     with: "[\n    " + entry("    ", "  ") + "\n  ]")
+    }
+    let lineStart = s.lineRange(for: NSRange(location: last.location, length: 0)).location
+    var indent = s.substring(with: NSRange(location: lineStart, length: last.location - lineStart))
+    if !indent.trimmingCharacters(in: .whitespaces).isEmpty { indent = "" }
+    let unit = indent.hasPrefix("\t") ? "\t" : "  "
+    return s.replacingCharacters(in: NSRange(location: NSMaxRange(last), length: 0), with: ",\n" + indent + entry(indent, unit))
+}
+
+/// Points every bookmark of the note at `from` (headings and blocks in it included) to `to`. Nil when nothing changes.
+func renameBookmark(_ text: String, from: String, to: String) -> String? {
+    let s = text as NSString
+    let mine = (bookmarkEntries(s)?.entries ?? []).filter { $0.path == from }
+    guard !mine.isEmpty, from != to else { return nil }
+    let out = NSMutableString(string: text)
+    for e in mine.reversed() { out.replaceCharacters(in: e.pathValue, with: jsonQuoted(to)) }
+    return out as String
+}
+
 // MARK: - Queries
 
 /// A `{{query …}}` split into its parts. `segments` holds the loose words around the `key::` markers:
@@ -1221,6 +1396,21 @@ func runSelfTest() -> Bool {
     check("prop segment comma inside a link", seg("[[A, B]], [[C, d"), "10|C, d")
     check("prop segment trailing comma", seg("[[Meeting]], "), "13|")
     check("linkified", linkified(["Meeting", "[[Deals]]"]).joined(separator: "|"), "[[Meeting]]|[[Deals]]")
+    let marks = "{\n  \"items\": [\n    {\n      \"type\": \"file\",\n      \"ctime\": 1,\n      \"path\": \"A/One.md\",\n      \"title\": \"First\"\n    },\n    {\n      \"type\": \"group\",\n      \"ctime\": 2,\n      \"items\": [\n        {\n          \"type\": \"file\",\n          \"ctime\": 3,\n          \"path\": \"Two.md\"\n        },\n        {\n          \"type\": \"file\",\n          \"ctime\": 4,\n          \"path\": \"Two.md\",\n          \"subpath\": \"#Head\"\n        }\n      ],\n      \"title\": \"G { [ \\\" ]\"\n    },\n    {\n      \"type\": \"search\",\n      \"ctime\": 5,\n      \"query\": \"x\"\n    }\n  ]\n}"
+    check("bookmarks read", bookmarkedNotes(marks).map { $0.path + "=" + $0.title }.joined(separator: "|"), "A/One.md=First|Two.md=")
+    check("bookmarks of a broken file", String(bookmarkedNotes("{\"items\": [").count), "0")
+    let added = toggleBookmark(marks, path: "New \"n\".md", ctime: 9) ?? ""
+    check("bookmark added last", added, marks.replacingOccurrences(of: "\"query\": \"x\"\n    }", with: "\"query\": \"x\"\n    },\n    {\n      \"type\": \"file\",\n      \"ctime\": 9,\n      \"path\": \"New \\\"n\\\".md\"\n    }"))
+    check("bookmark added then removed", toggleBookmark(added, path: "New \"n\".md", ctime: 0) ?? "", marks)
+    check("first bookmark removed", toggleBookmark(marks, path: "A/One.md", ctime: 0) ?? "", marks.replacingOccurrences(of: "    {\n      \"type\": \"file\",\n      \"ctime\": 1,\n      \"path\": \"A/One.md\",\n      \"title\": \"First\"\n    },\n", with: ""))
+    check("bookmark in a group removed, its heading kept", bookmarkedNotes(toggleBookmark(marks, path: "Two.md", ctime: 0) ?? "").map { $0.path }.joined(separator: "|") + "|" + String((toggleBookmark(marks, path: "Two.md", ctime: 0) ?? "").contains("#Head")), "A/One.md|true")
+    let one = toggleBookmark(nil, path: "N.md", ctime: 7) ?? ""
+    check("bookmark file created", one, "{\n  \"items\": [\n    {\n      \"type\": \"file\",\n      \"ctime\": 7,\n      \"path\": \"N.md\"\n    }\n  ]\n}")
+    check("only bookmark removed", toggleBookmark(one, path: "N.md", ctime: 0) ?? "", "{\n  \"items\": []\n}")
+    check("bookmark into an empty list", toggleBookmark("{\n  \"items\": []\n}", path: "N.md", ctime: 7) ?? "", one)
+    check("broken bookmark file is left alone", toggleBookmark("{\"items\": [", path: "N.md", ctime: 7) ?? "nil", "nil")
+    check("bookmark follows a rename", renameBookmark(marks, from: "Two.md", to: "B/Deux.md") ?? "", marks.replacingOccurrences(of: "\"Two.md\"", with: "\"B/Deux.md\""))
+    check("rename without a bookmark changes nothing", renameBookmark(marks, from: "Zed.md", to: "Y.md") ?? "nil", "nil")
     print(failed == 0 ? "selftest: all checks passed" : "selftest: \(failed) failed")
     return failed == 0
 }

@@ -8,7 +8,7 @@ Native macOS outliner (Swift, AppKit, TextKit 1) that edits an Obsidian vault in
 - An edit may only change the lines it is about. A note that is opened and not edited must stay byte-identical.
 - Never run or test against a real vault. Use `./scripts/make-test-vault.sh` and `--vault test-vault`.
 - Put text rules in `Editing.swift` as pure functions and add a check to `runSelfTest()` for each one.
-- Settings live in `Settings` (UserDefaults). Never write a setting into a note or into `.obsidian`, and never hard-code one vault's folder names: resolve folders through `Settings.folder(_:)`.
+- Settings live in `Settings` (UserDefaults). Never write a setting into a note or into `.obsidian`. The one file the app writes there is `bookmarks.json`, because bookmarks are shared with Obsidian; it is edited as text so nothing else in it moves. Also and never hard-code one vault's folder names: resolve folders through `Settings.folder(_:)`.
 - A feature whose folder is not set hides itself instead of failing.
 - After any change: `./build.sh`, then `--selftest`, then a `--snapshot` of the affected view, and for anything that writes, a scripted typing hook plus a `diff` of the note.
 

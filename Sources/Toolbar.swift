@@ -21,7 +21,7 @@ extension AppController: NSToolbarDelegate, NSToolbarItemValidation {
         ("attach", "paperclip", "Attach", "Attach a file to this note", #selector(attachCommand)),
         ("collapse", "arrow.down.right.and.arrow.up.left", "Collapse all", "Collapse every block", #selector(collapseAll)),
         ("expand", "arrow.up.left.and.arrow.down.right", "Expand all", "Expand every block", #selector(expandAll)),
-        ("pin", "pin", "Pin", "Pin this note to the top of the sidebar", #selector(togglePin)),
+        ("pin", "bookmark", "Bookmark", "Bookmark this note. Bookmarks are shared with Obsidian and listed at the top of the sidebar", #selector(togglePin)),
         ("props", "list.bullet.rectangle", "Properties", "Show or hide the properties panel", #selector(toggleProps)),
         ("side", "sidebar.right", "Side panel", "Open this note in a side panel (⌥⌘S). Control+click a link or a note in the sidebar to open it there", #selector(toggleSide)),
         ("random", "shuffle", "Random note", "Open a random note", #selector(openRandom)),
@@ -95,6 +95,7 @@ extension AppController: NSToolbarDelegate, NSToolbarItemValidation {
         }
         (toolbarItems["template"] as? NSMenuToolbarItem)?.menu = templateMenu()
         (toolbarItems["more"] as? NSMenuToolbarItem)?.menu = moreMenu()
+        toolbar.validateVisibleItems()      // so the Bookmark button fills in at once
     }
 
     /// The actions that are used now and then, kept out of the bar itself. Attach is left out when no attachments folder is set.
@@ -128,9 +129,9 @@ extension AppController: NSToolbarDelegate, NSToolbarItemValidation {
         case "obsidian": return currentNote != nil
         case "side": return currentNote != nil || sidePage != nil
         case "pin":
-            let pinned = currentNote.map { Settings.shared.pinned.contains($0.name) } ?? false
-            item.image = NSImage(systemSymbolName: pinned ? "pin.fill" : "pin", accessibilityDescription: "Pin")
-            item.toolTip = pinned ? "Unpin this note" : "Pin this note to the top of the sidebar"
+            let marked = currentNote.map { isBookmarked($0) } ?? false
+            item.image = NSImage(systemSymbolName: marked ? "bookmark.fill" : "bookmark", accessibilityDescription: "Bookmark")
+            item.toolTip = marked ? "Remove this note's bookmark" : "Bookmark this note. Bookmarks are shared with Obsidian and listed at the top of the sidebar"
             return currentNote != nil
         case "props":
             let on = Settings.shared.isOn("showProps")
@@ -205,11 +206,7 @@ extension AppController: NSToolbarDelegate, NSToolbarItemValidation {
 
     @objc func togglePin() {
         guard let note = currentNote else { NSSound.beep(); return }
-        var list = Settings.shared.pinned
-        if let i = list.firstIndex(of: note.name) { list.remove(at: i) } else { list.append(note.name) }
-        Settings.shared.pinned = list
-        outline.reloadData()
-        if !pinnedNode.children.isEmpty { outline.expandItem(pinnedNode) }
+        if !toggleBookmark(note) { NSSound.beep() }
     }
 
     @objc func openRandom() {

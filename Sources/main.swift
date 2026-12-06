@@ -1734,7 +1734,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
     let sideDoc = FlippedView()
     var sidePage: PageView?
     let sideClose = NSButton(title: "Close side panel", target: nil, action: nil)
-    let pinnedNode = Node(name: "Pinned", path: "pinned:")
+    let pinnedNode = Node(name: "Bookmarks", path: "pinned:")
+    var bookmarkPaths = Set<String>()       // vault paths of the notes bookmarked in Obsidian
+    var bookmarkStamp: Date?
     let vaultHeader = Node(name: "Vault", path: "header:")       // a section title above the folders, not a row to open
     var settingsWindow: SettingsWindowController?
     var popover: NSPopover?
@@ -1755,7 +1757,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         reindex()
         refreshToolbar()        // the toolbar was built before the scan knew which folders this vault has
         if let name = argument("--open") { open(name) } else { openAtLaunch() }
-        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.allPages.forEach { $0.checkDisk() } }
+        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.allPages.forEach { $0.checkDisk() }
+            self?.checkBookmarks()
+        }
         // A snapshot run must not take the keyboard: whatever is being typed elsewhere would land in the test note.
         if argument("--snapshot") == nil || argument("--hold") != nil { NSApp.activate(ignoringOtherApps: true) }
         started = true
@@ -1855,6 +1860,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.sideEditTest(typed) }
         }
         if let name = argument("--pin-test") { Settings.shared.pinned = [name]; rescan() }
+        if let name = argument("--bookmark-test") {     // what the Bookmark button does for this note
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                guard let note = self.vault.byName[name.lowercased()] else { print("bookmark: no such note"); return }
+                print("bookmark written:", self.toggleBookmark(note), "now:", self.pinnedNode.children.map { $0.name })
+            }
+        }
         if CommandLine.arguments.contains("--fold-all") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.collapseAll() } }
         if let which = argument("--popover") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { which == "calendar" ? self.showCalendar(nil) : self.showCapture(nil) } }
         if let tab = argument("--settings") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.showSettings(tab: Int(tab) ?? 0) } }
@@ -2035,7 +2046,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
                       ("Expand All", #selector(expandAll), "", []),
                       ("Show or Hide Properties", #selector(toggleProps), "", []),
                       ("Side Panel", #selector(toggleSide), "s", [.command, .option]),
-                      ("Pin or Unpin This Note", #selector(togglePin), "", [])])
+                      ("Add or Remove Bookmark", #selector(togglePin), "", [])])
         menu("Go", [("Today", #selector(openToday), "j", [.command, .shift]),
                     ("Random Note", #selector(openRandom), "", []),
                     ("Open in Obsidian", #selector(openInObsidian), "", []),
@@ -2142,6 +2153,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         // What the app remembers about the note follows it.
         let s = Settings.shared
         if s.pinned.contains(note.name) { s.pinned = s.pinned.map { $0 == note.name ? name : $0 } }
+        if let url = bookmarksURL, let text = try? String(contentsOf: url, encoding: .utf8),
+           let new = renameBookmark(text, from: vaultPath(from), to: vaultPath(dest)) {
+            try? Data(new.utf8).write(to: url, options: .atomic)
+        }
         if let folds = UserDefaults.standard.stringArray(forKey: "folds:" + from.path) {
             UserDefaults.standard.set(folds, forKey: "folds:" + dest.path)
             UserDefaults.standard.removeObject(forKey: "folds:" + from.path)
@@ -2508,6 +2523,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
             if let n = outline.item(atRow: row) as? Node, outline.isItemExpanded(n) { expanded.insert(n.path) }
         }
         roots = vault.scan()
+        loadBookmarks()
         outline.reloadData()
         func restore(_ nodes: [Node]) {
             for n in nodes where n.note == nil && expanded.contains(n.path) {
@@ -2600,11 +2616,85 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         if let name = sender.representedObject as? String { open(name) }
     }
 
+    // MARK: Bookmarks
+
+    /// Obsidian's bookmarks file. Nil when the vault has no `.obsidian` folder; bookmarks then stay in this app's settings.
+    var bookmarksURL: URL? {
+        let dir = vault.root.appendingPathComponent(".obsidian")
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { return nil }
+        return dir.appendingPathComponent("bookmarks.json")
+    }
+
+    func vaultPath(_ url: URL) -> String {
+        let root = vault.root.standardizedFileURL.path, path = url.standardizedFileURL.path
+        return path.hasPrefix(root + "/") ? String(path.dropFirst(root.count + 1)) : path
+    }
+
+    func isBookmarked(_ note: Note) -> Bool {
+        bookmarkPaths.contains(vaultPath(note.url)) || Settings.shared.pinned.contains(note.name)
+    }
+
+    /// Rebuilds the sidebar's Bookmarks group: Obsidian's bookmarked notes, then notes pinned here before bookmarks were shared.
+    func loadBookmarks() {
+        let text = bookmarksURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+        bookmarkStamp = bookmarksURL.flatMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+        var byPath: [String: Note] = [:]
+        for n in vault.notes { byPath[vaultPath(n.url)] = n }
+        var nodes: [Node] = []
+        bookmarkPaths = []
+        for b in text.map(bookmarkedNotes) ?? [] {
+            guard let note = byPath[b.path] else { continue }
+            bookmarkPaths.insert(b.path)
+            nodes.append(Node(name: b.title.isEmpty ? note.name : b.title, path: "pinned:" + b.path, note: note))
+        }
+        for name in Settings.shared.pinned {
+            guard let note = vault.byName[name.lowercased()], !bookmarkPaths.contains(vaultPath(note.url)) else { continue }
+            nodes.append(Node(name: note.name, path: "pinned:" + note.name, note: note))
+        }
+        pinnedNode.children = nodes
+    }
+
+    /// Picks up a bookmark added or removed in Obsidian while this app is open.
+    func checkBookmarks() {
+        let stamp = bookmarksURL.flatMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+        guard stamp != bookmarkStamp else { return }
+        loadBookmarks()
+        guard results == nil else { return }
+        outline.reloadData()
+        if !pinnedNode.children.isEmpty { outline.expandItem(pinnedNode) }
+        refreshToolbar()
+    }
+
+    /// Bookmarks the note or removes its bookmark. Returns false when Obsidian's file could not be read or written.
+    @discardableResult
+    func toggleBookmark(_ note: Note) -> Bool {
+        let s = Settings.shared
+        let wasPinnedHere = s.pinned.contains(note.name)
+        if wasPinnedHere { s.pinned = s.pinned.filter { $0 != note.name } }
+        defer {
+            loadBookmarks()
+            outline.reloadData()
+            if !pinnedNode.children.isEmpty { outline.expandItem(pinnedNode) }
+            refreshToolbar()
+        }
+        guard let url = bookmarksURL else {
+            if !wasPinnedHere { s.pinned = s.pinned + [note.name] }
+            return true
+        }
+        let path = vaultPath(note.url)
+        if wasPinnedHere && !bookmarkPaths.contains(path) { return true }     // it was only pinned here, and now is not
+        let old = try? String(contentsOf: url, encoding: .utf8)
+        if old == nil, FileManager.default.fileExists(atPath: url.path) { return false }
+        guard let new = Lapa.toggleBookmark(old, path: path, ctime: Int(Date().timeIntervalSince1970 * 1000)) else { return false }
+        do { try Data(new.utf8).write(to: url, options: .atomic) } catch { return false }
+        return true
+    }
+
     // MARK: Sidebar
 
     var top: [Node] {
         if let r = results { return r }
-        pinnedNode.children = Settings.shared.pinned.compactMap { vault.byName[$0.lowercased()] }.map { Node(name: $0.name, path: "pinned:" + $0.name, note: $0) }
         return (vault.dailyFolder == nil ? [] : [journalNode]) + [tasksNode, agendaNode] + (pinnedNode.children.isEmpty ? [] : [pinnedNode]) + [vaultHeader] + roots
     }
 
@@ -2631,7 +2721,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         if n.isJournal { return ("book", true) }
         if n === tasksNode { return ("checklist", true) }
         if n === agendaNode { return ("calendar", true) }
-        if n === pinnedNode { return ("pin", false) }
+        if n === pinnedNode { return ("bookmark", false) }
         if n.base != nil { return ("tablecells", false) }
         if n.reveal != nil { return ("text.magnifyingglass", false) }
         return (n.note == nil ? "folder" : "doc.text", false)

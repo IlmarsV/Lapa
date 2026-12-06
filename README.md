@@ -35,7 +35,9 @@ On first launch the app asks for your vault folder (the one containing `.obsidia
 
 ## Toolbar and Settings
 
-The toolbar has a sidebar toggle, back and forward, Today, a calendar, Quick capture, New note, a template menu, Pin, Properties, Side panel, a More menu (Collapse all, Expand all, Attach, Random note, Open in Obsidian) and Settings. A button whose folder is not set (daily notes, templates, attachments) is left out.
+The toolbar has a sidebar toggle, back and forward, Today, a calendar, Quick capture, New note, a template menu, Bookmark, Properties, Side panel, a More menu (Collapse all, Expand all, Attach, Random note, Open in Obsidian) and Settings. A button whose folder is not set (daily notes, templates, attachments) is left out.
+
+Bookmark adds the open note to Obsidian's bookmarks or removes it. Bookmarked notes are listed in a "Bookmarks" group at the top of the sidebar, read from `.obsidian/bookmarks.json`, so the list is the same in both apps. This is the only file Lapa changes in `.obsidian`. Bookmarks of headings, blocks, folders and searches are kept but not listed.
 
 Settings (Option+Cmd+,) has four tabs: General, Appearance, Folders and New notes. Folder settings are read from Obsidian's own files first (`.obsidian/daily-notes.json`, Templater's `templates_folder`, and `attachmentFolderPath`, `newFileLocation` and `userIgnoreFilters` in `.obsidian/app.json`), then guessed from folder names, and can be overridden. Everything is saved in the app's preferences (`defaults read local.lapa`), never in notes or in `.obsidian`. Look settings are shared by all vaults; folder settings are per vault.
 

@@ -199,7 +199,7 @@ At the bottom of a note, a "Linked references" list of every other note that lin
 | New note | Asks for a name, starting with today's date, and which template to use (Cmd+N) |
 | Templates | "New note from" a template, shown with the folder it will be filed in. "Insert into this note" drops a template's body where your cursor is |
 | Quick capture | One line straight into today's daily note under Tasks, as a task, idea, question or reminder (Option+Cmd+N) |
-| Pin | Keeps this note in a "Pinned" group at the top of the sidebar |
+| Bookmark | Adds this note to Obsidian's bookmarks, or removes it. Bookmarked notes are listed in a "Bookmarks" group at the top of the sidebar, and a bookmark made in Obsidian shows up here too |
 | Properties | Shows or hides the properties panel above notes. In the panel, click a value or a name to change it, "+ Add property" to add one (it lists the property names your other notes already use first, then offers what you typed as a new one), and × to remove one. A date property takes typed days ("tomorrow", "next friday", "15 dec") and has a small calendar to pick from |
 | Side panel | Opens this note in a second pane on the right, so you can go elsewhere in the main one (Option+Cmd+S). Control+click (or Shift+click) any link, or a note in the sidebar, to open it there. Both panes can be edited at any time |
 | More (the circle with three dots) | Collapse all and Expand all fold or unfold every block. Attach a file copies it into your attachments folder and embeds it where your cursor is. Random note opens a note at random (not daily notes or templates). Open in Obsidian opens the same note there, useful for editing Bases |
