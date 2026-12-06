@@ -1,3 +1,5 @@
+<img src="docs/logo.png" width="120" alt="The Lapa icon: a green leaf with an indented outline cut out of it">
+
 # Lapa
 
 Lapa (Latvian for both "leaf" and "page") is a native macOS outliner that edits an Obsidian vault in place. The markdown files stay the only source of truth: no database, no import, no export.

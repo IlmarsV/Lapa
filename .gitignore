@@ -5,3 +5,4 @@ test-vault/
 *.png
 !docs/screenshots/*.png
 DEVELOPMENT.md
+!docs/logo.png
