@@ -151,10 +151,81 @@ func indentEdit(_ s: NSString, sel: NSRange, dir: Int, unit: String) -> Edit? {
     return Edit(range: range, text: out, select: select)
 }
 
-/// Enter inside a list item: start the next block.
-func enterEdit(_ s: NSString, sel: NSRange, unit: String) -> Edit? {
+/// Enter on a plain paragraph or a heading: the next line starts a bullet, as in an outliner.
+/// Not inside a code block, a table, a quote or a divider, and not from the very start of the line.
+func enterStartsBullet(_ s: NSString, sel: NSRange, li: LineInfo) -> Edit? {
+    let contentEnd = NSMaxRange(li.content)
+    guard !li.isItem, !li.isBlank, li.width == 0, sel.location > li.content.location, NSMaxRange(sel) <= contentEnd else { return nil }
+    let t = s.substring(with: li.content).trimmingCharacters(in: .whitespaces)
+    for start in ["|", ">", "```", "~~~", "---", "___", "***", "$$", "{{", "<"] where t.hasPrefix(start) { return nil }
+    var fence = false, p = 0
+    while p < li.range.location {
+        let line = s.lineRange(for: NSRange(location: p, length: 0))
+        if s.substring(with: line).trimmingCharacters(in: .whitespaces).hasPrefix("```") { fence.toggle() }
+        p = NSMaxRange(line)
+    }
+    guard !fence else { return nil }
+    var from = NSMaxRange(sel)
+    while from < contentEnd, s.character(at: from) == 32 { from += 1 }      // the space the line was split at
+    let rest = s.substring(with: NSRange(location: from, length: contentEnd - from))
+    return Edit(range: NSRange(location: sel.location, length: contentEnd - sel.location), text: "\n- " + rest,
+                select: NSRange(location: sel.location + 3, length: 0))
+}
+
+/// Puts a mark (`**`, `*`, `~~`, `==`, a backtick, `[[ ]]`) around the selection, or takes it off when it is already there.
+/// With nothing selected it leaves an empty pair with the caret inside.
+func wrapEdit(_ s: NSString, sel: NSRange, open: String, close: String) -> Edit {
+    let o = (open as NSString).length, c = (close as NSString).length
+    func has(_ at: Int, _ text: String) -> Bool {
+        let n = (text as NSString).length
+        return at >= 0 && at + n <= s.length && s.substring(with: NSRange(location: at, length: n)) == text
+    }
+    // A single `*` beside another `*` is the edge of bold, not italic.
+    func lone(_ at: Int, _ text: String, outer: Int) -> Bool {
+        guard has(at, text) else { return false }
+        guard text == "*" else { return true }
+        let two = outer >= 0 && outer < s.length && s.character(at: outer) == 42
+        let three = two && (outer < at ? outer - 1 >= 0 && s.character(at: outer - 1) == 42 : outer + 1 < s.length && s.character(at: outer + 1) == 42)
+        return !two || three
+    }
+    var r = sel
+    while r.length > 0, s.character(at: r.location) == 32 { r.location += 1; r.length -= 1 }      // leave outer spaces outside the marks
+    while r.length > 0, s.character(at: NSMaxRange(r) - 1) == 32 { r.length -= 1 }
+    let inner = s.substring(with: r)
+    if lone(r.location - o, open, outer: r.location - o - 1), lone(NSMaxRange(r), close, outer: NSMaxRange(r) + c) {       // marks just outside
+        return Edit(range: NSRange(location: r.location - o, length: r.length + o + c), text: inner,
+                    select: NSRange(location: r.location - o, length: r.length))
+    }
+    if r.length >= o + c, inner.hasPrefix(open), inner.hasSuffix(close), open != "*" || !inner.hasPrefix("**") || inner.hasPrefix("***") {
+        let bare = (inner as NSString).substring(with: NSRange(location: o, length: r.length - o - c))
+        return Edit(range: r, text: bare, select: NSRange(location: r.location, length: r.length - o - c))
+    }
+    return Edit(range: r, text: open + inner + close, select: NSRange(location: r.location + o, length: r.length))
+}
+
+/// The checkbox of the line at the caret, one step on: no box -> `[ ]` -> `[x]` -> no box. A plain line becomes a bullet first.
+func taskEdit(_ s: NSString, sel: NSRange) -> Edit {
     let li = lineInfo(s, sel.location)
-    if !li.isItem { return enterOnQuoteLine(s, sel: sel, li: li) ?? enterOnPropertyLine(s, sel: sel, li: li) }
+    func moved(_ at: Int, _ by: Int) -> NSRange { NSRange(location: max(at, sel.location + (sel.location >= at ? by : 0)), length: 0) }
+    if !li.isItem {
+        let at = li.content.location + (li.lead as NSString).length
+        return Edit(range: NSRange(location: at, length: 0), text: "- [ ] ", select: moved(at, 6))
+    }
+    let box = li.content.location + (li.lead as NSString).length + (li.marker as NSString).length
+    guard let task = li.task else { return Edit(range: NSRange(location: box, length: 0), text: "[ ] ", select: moved(box, 4)) }
+    let n = (task as NSString).length
+    if task.hasPrefix("[ ]") { return Edit(range: NSRange(location: box + 1, length: 1), text: "x", select: sel) }
+    let caret = sel.location <= box ? sel.location : max(box, sel.location - n)
+    return Edit(range: NSRange(location: box, length: n), text: "", select: NSRange(location: caret, length: 0))
+}
+
+/// Enter inside a list item: start the next block.
+func enterEdit(_ s: NSString, sel: NSRange, unit: String, bullets: Bool = true) -> Edit? {
+    let li = lineInfo(s, sel.location)
+    if !li.isItem {
+        return enterOnQuoteLine(s, sel: sel, li: li) ?? enterOnPropertyLine(s, sel: sel, li: li)
+            ?? (bullets ? enterStartsBullet(s, sel: sel, li: li) : nil)
+    }
     let contentEnd = NSMaxRange(li.content)
     guard NSMaxRange(sel) <= contentEnd else { return nil }
 
@@ -421,6 +492,19 @@ func listValues(_ typed: String) -> (values: [String], allLinks: Bool) {
         return (links.map { ns.substring(with: $0.range) }, true)
     }
     return (typed.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }, false)
+}
+
+/// A line of a note as a short preview: without the marks that only mean something to markdown.
+func plainPreview(_ line: String) -> String {
+    var t = line
+    let ns = t as NSString
+    for m in RX.link.matches(in: t, range: NSRange(location: 0, length: ns.length)).reversed() {
+        let shown = m.range(at: 2).location != NSNotFound ? String((t as NSString).substring(with: m.range(at: 2)).dropFirst())
+                                                          : (t as NSString).substring(with: m.range(at: 1))
+        t = (t as NSString).replacingCharacters(in: m.range, with: shown)
+    }
+    for mark in ["**", "__", "==", "~~", "`"] { t = t.replacingOccurrences(of: mark, with: "") }
+    return t.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
 }
 
 /// The value being typed in a property field: the part after the last comma that is not inside a `[[link]]`.
@@ -1169,7 +1253,8 @@ func runSelfTest() -> Bool {
     check("cannot indent past parent", tab("- a\n\t- b", 6, 1), "- a\n\t- b")
     check("outdent", tab("- a\n\t- b\n\t\t- c\n- d", 6, -1), "- a\n- b\n\t- c\n- d")
     check("outdent spaces", applyEdit("- a\n  - b", indentEdit("- a\n  - b" as NSString, sel: NSRange(location: 8, length: 0), dir: -1, unit: "  ")), "- a\n- b")
-    check("paragraph is left alone", enter("plain text", 5), "plain text")
+    check("paragraph is left alone when the setting is off",
+          applyEdit("plain text", enterEdit("plain text" as NSString, sel: NSRange(location: 5, length: 0), unit: "\t", bullets: false)), "plain text")
     check("callout title steps into its body", enter("> [!note] T\n> ", 11), "> [!note] T\n> ")
     check("callout title caret lands in body", String(enterEdit("> [!note] T\n> " as NSString, sel: NSRange(location: 11, length: 0), unit: "\t")?.select.location ?? -1), "14")
     check("callout title without body gets one", enter("> [!note] T", 11), "> [!note] T\n> ")
@@ -1388,6 +1473,29 @@ func runSelfTest() -> Bool {
           "---\nA: 1\n---\n- [ ] one\n\t- [ ] two ^b1\n```\n- [ ] one\n```\n- [ ] one\n- [ ] done\n")
     check("tick missing line", setTaskMark(ticks, raw: "- [ ] gone", mark: "x") ?? "nil", "nil")
     check("tick a plain bullet", setTaskMark("- plain", raw: "- plain", mark: "x") ?? "nil", "nil")
+    check("enter on a paragraph starts a bullet", enter("hello", 5), "hello\n- ")
+    check("enter on a heading starts a bullet", enter("## Plan", 7), "## Plan\n- ")
+    check("enter mid paragraph carries the rest", enter("hello world", 5), "hello\n- world")
+    check("enter in a code block stays plain", enter("```\ncode", 8), "```\ncode")
+    check("enter on a table row stays plain", enter("| a | b |", 9), "| a | b |")
+    check("enter at line start stays plain", enter("hello", 0), "hello")
+    func wrap(_ t: String, _ a: Int, _ n: Int, _ o: String, _ c: String? = nil) -> String {
+        applyEdit(t, wrapEdit(t as NSString, sel: NSRange(location: a, length: n), open: o, close: c ?? o))
+    }
+    check("bold on", wrap("a word b", 2, 4, "**"), "a **word** b")
+    check("bold off, marks outside", wrap("a **word** b", 4, 4, "**"), "a word b")
+    check("bold off, marks selected", wrap("a **word** b", 2, 8, "**"), "a word b")
+    check("italic inside bold", wrap("a **word** b", 4, 4, "*"), "a ***word*** b")
+    check("italic off inside bold", wrap("a ***word*** b", 5, 4, "*"), "a **word** b")
+    check("empty pair", wrap("ab", 1, 0, "=="), "a====b")
+    check("link on", wrap("see Other note", 4, 10, "[[", "]]"), "see [[Other note]]")
+    check("spaces stay outside", wrap("a word b", 1, 6, "~~"), "a ~~word~~ b")
+    func box(_ t: String, _ at: Int) -> String { applyEdit(t, taskEdit(t as NSString, sel: NSRange(location: at, length: 0))) }
+    check("checkbox on a bullet", box("\t- call", 5), "\t- [ ] call")
+    check("checkbox ticked", box("- [ ] call", 8), "- [x] call")
+    check("checkbox off", box("- [x] call", 8), "- call")
+    check("checkbox on a plain line", box("call", 2), "- [ ] call")
+    check("plain preview", plainPreview("**light**. The ==greeting== went to [[Ann|her]] and [[Bob]] `x`"), "light. The greeting went to her and Bob x")
     func seg(_ t: String) -> String { let s = propSegment(t); return "\(s.start)|\(s.query)" }
     check("prop segment empty", seg(""), "0|")
     check("prop segment plain", seg("Pers"), "0|Pers")

@@ -740,9 +740,17 @@ final class PageView: NSView, NSTextViewDelegate {
         propsView.suggestNames = { [weak app] typed, have in
             propNameChoices(typed, used: app?.vault.propNames() ?? [], have: have).map { Completion(title: $0.title, detail: $0.detail, insert: $0.insert) }
         }
+        propsView.onOpenLink = { [weak app] target in app?.open(target) }
+        propsView.canOpenDay = app.vault.dailyFolder != nil
+        propsView.onOpenDay = { [weak app] day in
+            guard let app = app, app.vault.dailyFolder != nil else { return false }
+            app.openDay(day)
+            return true
+        }
         propsView.isLinkProp = { [weak app] prop in app?.vault.isLinkProp(prop.key) ?? false }
         propsView.isDateProp = { [weak app] prop in prop.list == nil && (app?.vault.isDateProp(prop.key) ?? false) }
         text.delegate = self
+        text.gutter = 14
         text.onLink = { [weak app] target in app?.open(target) }
         text.onPasteFiles = { [weak self, weak app] urls in
             guard let self = self, let app = app else { return false }
@@ -995,6 +1003,7 @@ final class PageView: NSView, NSTextViewDelegate {
     }
 
     func propNameTest(typed: String) -> [String] { propsView.nameTest(typed: typed) }
+    func propClickTest(key: String) -> Bool { propsView.clickTest(key: key) }
     func propTest(key: String, typed: String) -> [String] { propsView.typeTest(key: key, typed: typed) }
 
     private func prop(_ key: String) -> Prop? { parseProps(front).first { $0.key == key } }
@@ -1079,9 +1088,10 @@ final class PageView: NSView, NSTextViewDelegate {
             crumb.frame = NSRect(x: 0, y: y, width: width, height: 22)
             y += 30
         }
-        text.frame = NSRect(x: 0, y: y, width: width, height: text.frame.height)
+        let g = text.gutter      // the collapse arrows hang to the left of the column, so the text lines up with the title
+        text.frame = NSRect(x: -g, y: y, width: width + g, height: text.frame.height)
         let th = text.fittingHeight()
-        text.frame = NSRect(x: 0, y: y, width: width, height: th)
+        text.frame = NSRect(x: -g, y: y, width: width + g, height: th)
         y += th
         if !pastToggle.isHidden {
             y += 28
@@ -1823,6 +1833,48 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
                 print("offered:", page.propTest(key: parts[0], typed: parts[1]))
             }
         }
+        if CommandLine.arguments.contains("--format-test") {     // formats words of the opened note the way the bar's buttons do
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                guard let page = self.pages.first else { return }
+                let t = page.text
+                self.window.makeFirstResponder(t)
+                func select(_ word: String) {
+                    let r = (t.string as NSString).range(of: word)
+                    if r.location != NSNotFound { t.setSelectedRange(r) } else { print("not found:", word) }
+                }
+                select("parent"); t.formatBold(nil); t.formatItalic(nil)
+                select("child"); t.formatStrike(nil)
+                select("last"); t.formatHighlight(nil)
+                select("heading"); t.formatLink(nil)
+                select("Renewal"); t.formatCode(nil); t.formatCode(nil)          // on and off again: no change
+                select("a finished"); t.formatCheckbox(nil)                      // done -> no box
+                select("task to do"); t.formatCheckbox(nil)                      // to do -> done
+                select("Acme"); t.formatCheckbox(nil)                            // a bullet gets a box
+                select("last"); t.refreshFormatBar()
+                t.setSelectedRange(NSRange(location: (t.string as NSString).length, length: 0))
+                t.insertText("\nplain line", replacementRange: t.selectedRange())
+                t.insertNewline(nil)
+                t.insertText("after it", replacementRange: t.selectedRange())
+                select("last"); t.refreshFormatBar()
+                print("bar shown:", FormatBar.shared.isVisible(for: t))
+                if let path = self.argument("--snapshot"), let view = FormatBar.shared.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                    view.cacheDisplay(in: view.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path + ".bar.png"))
+                }
+                page.save()
+            }
+        }
+        if let key = argument("--propclick-test") {     // clicks the first link or date shown in that property's value
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                print("clicked:", self.pages.first?.propClickTest(key: key) ?? false, "now showing:", self.pages.first?.note.name ?? "")
+            }
+        }
+        if let q = argument("--search-test") {          // types into the sidebar search
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                self.search.stringValue = q
+                self.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: self.search))
+            }
+        }
         if let text = argument("--capture-test") {      // what Quick capture does, without the popover
             print("captured:", capture(text, mark: argument("--mark") ?? " "))
         }
@@ -2028,6 +2080,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
                       ("Select All", #selector(NSText.selectAll(_:)), "a", .command),
                       ("Copy Block Reference", #selector(OutlineTextView.copyBlockReference(_:)), "c", [.command, .shift]),
                       ("Copy Block Embed", #selector(OutlineTextView.copyBlockEmbed(_:)), "e", [.command, .shift])])
+        menu("Format", [("Bold", #selector(OutlineTextView.formatBold(_:)), "b", .command),
+                        ("Italic", #selector(OutlineTextView.formatItalic(_:)), "i", .command),
+                        ("Strikethrough", #selector(OutlineTextView.formatStrike(_:)), "x", [.command, .shift]),
+                        ("Highlight", #selector(OutlineTextView.formatHighlight(_:)), "h", [.command, .shift]),
+                        ("Code", #selector(OutlineTextView.formatCode(_:)), "e", .command),
+                        ("Link to a Note", #selector(OutlineTextView.formatLink(_:)), "k", .command),
+                        ("Checkbox", #selector(OutlineTextView.formatCheckbox(_:)), "\r", .command)])
         func arrow(_ key: Int) -> String { String(UnicodeScalar(UInt16(key)).map(Character.init) ?? " ") }
         menu("Block", [("Zoom In", #selector(OutlineTextView.zoomIntoBlock(_:)), ".", .command),
                        ("Zoom Out", #selector(OutlineTextView.zoomOutOfBlock(_:)), ",", .command),
@@ -2714,7 +2773,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
     func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? { SoftRowView() }
     func outlineView(_ outlineView: NSOutlineView, isGroupItem item: Any) -> Bool { (item as? Node) === vaultHeader }
     func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool { (item as? Node) !== vaultHeader }
-    func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat { (item as? Node) === vaultHeader ? 30 : 26 }
+    func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
+        guard let n = item as? Node else { return 26 }
+        return n === vaultHeader ? 30 : n.reveal != nil ? 42 : 26     // a text hit has its note's name on a second line
+    }
 
     /// The symbol in front of a sidebar row, and whether it is one of the app's own views (drawn in the accent colour).
     func sidebarSymbol(_ n: Node) -> (name: String, accent: Bool) {
@@ -2737,6 +2799,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
             cell.identifier = id
             let label = NSTextField(labelWithString: "")
             label.lineBreakMode = .byTruncatingTail
+            label.cell?.truncatesLastVisibleLine = true
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             label.translatesAutoresizingMaskIntoConstraints = false
             let icon = NSImageView()
             icon.translatesAutoresizingMaskIntoConstraints = false
@@ -2769,9 +2833,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         cell.imageView?.contentTintColor = symbol.accent ? Theme.link : leaf ? Theme.faint : Theme.muted
         cell.textField?.font = NSFont.systemFont(ofSize: 13, weight: .regular)
         cell.textField?.textColor = leaf ? Theme.text.withAlphaComponent(0.72) : Theme.text
-        if n.reveal != nil, let note = n.note {     // a text-search hit: the line, then its note
-            let text = NSMutableAttributedString(string: n.name, attributes: [.foregroundColor: NSColor.labelColor])
-            text.append(NSAttributedString(string: "  " + note.name, attributes: [.foregroundColor: NSColor.tertiaryLabelColor,
+        cell.textField?.maximumNumberOfLines = n.reveal != nil ? 2 : 1
+        if n.reveal != nil, let note = n.note {     // a text-search hit: the line, and its note's name under it
+            let one = NSMutableParagraphStyle()     // each of the two lines is cut with "…", never wrapped
+            one.lineBreakMode = .byTruncatingTail
+            let text = NSMutableAttributedString(string: plainPreview(n.name), attributes: [.foregroundColor: NSColor.labelColor, .paragraphStyle: one,
+                                                                                            .font: NSFont.systemFont(ofSize: 13)])
+            text.append(NSAttributedString(string: "\n" + note.name, attributes: [.foregroundColor: NSColor.tertiaryLabelColor, .paragraphStyle: one,
                                                                                   .font: NSFont.systemFont(ofSize: 11)]))
             cell.textField?.attributedStringValue = text
         } else if n.base != nil {     // a base: marked so it is not mistaken for a note

@@ -401,6 +401,31 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
     private var revealed: NSRange?
     private var applying = false
 
+    /// Room on the left for the collapse arrows. The page sets it and moves the view left by as much, so text stays where it was.
+    var gutter: CGFloat = 0 { didSet { textContainerInset = NSSize(width: 6 + gutter, height: 2) } }
+    private var nestCache: [Int: Bool] = [:]    // line start -> something is nested under it; emptied when the text changes
+
+    /// Where the collapse arrow of the line starting at `loc` goes. Nil when the line has nothing nested under it.
+    private func foldArrowRect(lineAt loc: Int) -> NSRect? {
+        guard gutter > 0, let lm = layoutManager, let ts = textStorage, loc < ts.length else { return nil }
+        if ts.attribute(.olFolded, at: loc, effectiveRange: nil) != nil { return nil }      // inside a collapsed block
+        let nested: Bool
+        if let known = nestCache[loc] { nested = known } else { nested = foldRange(at: loc) != nil; nestCache[loc] = nested }
+        guard nested else { return nil }
+        // A hidden character has no glyph of its own, so measure from the first shown one on the line.
+        let s = ts.string as NSString
+        let info = lineInfo(s, loc)
+        var c = loc + (info.lead as NSString).length
+        let end = NSMaxRange(info.content)
+        let active = activeRange.map { NSLocationInRange(loc, $0) } ?? false
+        while c < end, c < ts.length - 1, Theme.livePreview, !active, ts.attribute(.olHidden, at: c, effectiveRange: nil) != nil { c += 1 }
+        let g = lm.glyphIndexForCharacter(at: min(c, ts.length - 1))
+        let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
+        let at = lm.location(forGlyphAt: g)
+        let origin = textContainerOrigin
+        return NSRect(x: origin.x + frag.minX + at.x - 16, y: origin.y + frag.minY + (frag.height - 14) / 2, width: 12, height: 14)
+    }
+
     static func make() -> OutlineTextView {
         let storage = NSTextStorage()
         let manager = NSLayoutManager()
@@ -446,6 +471,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
     func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions,
                      range editedRange: NSRange, changeInLength delta: Int) {
         if editedMask.contains(.editedCharacters) {
+            nestCache = [:]
             restyle(textStorage, editedRange, zoom: baseLevel)
             applyRefs(editedRange)
             applyQueries(editedRange)
@@ -571,6 +597,34 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
         ts.removeAttribute(.olFolded, range: all)
         ts.endEditing()
         refreshGlyphs(all)
+    }
+
+    // MARK: Formatting
+
+    private func format(_ open: String, _ close: String? = nil) {
+        guard isEditable else { return }
+        apply(wrapEdit(string as NSString, sel: selectedRange(), open: open, close: close ?? open), scroll: false)
+    }
+    @objc func formatBold(_ sender: Any?) { format("**") }
+    @objc func formatItalic(_ sender: Any?) { format("*") }
+    @objc func formatStrike(_ sender: Any?) { format("~~") }
+    @objc func formatHighlight(_ sender: Any?) { format("==") }
+    @objc func formatCode(_ sender: Any?) { format("`") }
+    @objc func formatLink(_ sender: Any?) { format("[[", "]]") }
+    @objc func formatCheckbox(_ sender: Any?) {
+        guard isEditable else { return }
+        apply(taskEdit(string as NSString, sel: selectedRange()), scroll: false)
+    }
+
+    /// The little bar over selected text. It follows the selection and goes when there is none.
+    func refreshFormatBar() {
+        let bar = FormatBar.shared
+        let sel = selectedRange()
+        guard isEditable, sel.length > 0, window?.firstResponder === self, !CompletionPopup.shared.isVisible(for: self) else {
+            if bar.isVisible(for: self) { bar.hide() }
+            return
+        }
+        bar.show(over: firstRect(forCharacterRange: sel, actualRange: nil), owner: self)
     }
 
     @objc func collapseBlock(_ sender: Any?) { setFold(at: selectedRange().location, folded: true) }
@@ -776,6 +830,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
 
     override func resignFirstResponder() -> Bool {
         if CompletionPopup.shared.isVisible(for: self) { CompletionPopup.shared.hide() }
+        if FormatBar.shared.isVisible(for: self) { FormatBar.shared.hide() }
         let ok = super.resignFirstResponder()
         DispatchQueue.main.async { [weak self] in self?.updateActive() }
         return ok
@@ -877,6 +932,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
         if !stillSelecting { refreshCompletion(open: false) }
+        if !stillSelecting { DispatchQueue.main.async { [weak self] in self?.refreshFormatBar() } }
         if !stillSelecting && !applying { updateActive() }
         // Keep the caret out of text hidden by a collapsed block.
         if !stillSelecting, !applying, let ts = textStorage {
@@ -1147,7 +1203,7 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
             scrollRangeToVisible(selectedRange())
             return
         }
-        if let e = enterEdit(string as NSString, sel: selectedRange(), unit: unit) { apply(e) } else { super.insertNewline(sender) }
+        if let e = enterEdit(string as NSString, sel: selectedRange(), unit: unit, bullets: Settings.shared.isOn("bulletLines")) { apply(e) } else { super.insertNewline(sender) }
     }
 
     override func insertTab(_ sender: Any?) {
@@ -1187,6 +1243,15 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
 
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
+        if gutter > 0, isEditable || foldsReadOnly, let lm = layoutManager, let tc = textContainer, let ts = textStorage, ts.length > 0 {
+            let q = NSPoint(x: p.x - textContainerOrigin.x, y: p.y - textContainerOrigin.y)
+            let c = lm.characterIndexForGlyph(at: lm.glyphIndex(for: q, in: tc))
+            let start = (ts.string as NSString).lineRange(for: NSRange(location: min(c, ts.length - 1), length: 0)).location
+            if let arrow = foldArrowRect(lineAt: start), arrow.insetBy(dx: -4, dy: -3).contains(p) {
+                setFold(at: start, folded: nil)
+                return
+            }
+        }
         if let ts = textStorage, ts.length > 0,
            let hit = queryGeometry(in: NSRange(location: 0, length: ts.length)).first(where: { $0.row != nil && $0.rect.contains(p) }),
            let row = hit.row {
@@ -1358,6 +1423,29 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
                 }
             }
         }
+        // A small arrow in front of every line that has something nested under it: down when open, right when collapsed.
+        var lineAt = lines.location
+        while gutter > 0, lineAt < NSMaxRange(lines) {
+            let whole = s.lineRange(for: NSRange(location: lineAt, length: 0))
+            if let box = foldArrowRect(lineAt: lineAt) {
+                let shut = isFolded(at: lineAt)
+                let arrow = NSBezierPath()
+                if shut {
+                    arrow.move(to: NSPoint(x: box.midX - 2, y: box.midY - 4))
+                    arrow.line(to: NSPoint(x: box.midX + 3, y: box.midY))
+                    arrow.line(to: NSPoint(x: box.midX - 2, y: box.midY + 4))
+                } else {
+                    arrow.move(to: NSPoint(x: box.midX - 4, y: box.midY - 2))
+                    arrow.line(to: NSPoint(x: box.midX + 4, y: box.midY - 2))
+                    arrow.line(to: NSPoint(x: box.midX, y: box.midY + 3))
+                }
+                arrow.close()
+                (shut ? Theme.muted : Theme.faint.withAlphaComponent(0.55)).setFill()
+                arrow.fill()
+            }
+            if whole.length == 0 { break }
+            lineAt = NSMaxRange(whole)
+        }
         Theme.bullet.setFill()
         ts.enumerateAttribute(.olBullet, in: lines) { value, range, _ in
             guard value != nil, !collapsedAway(range.location) else { return }
@@ -1381,6 +1469,31 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
 /// A property's value field. It says when it takes the keyboard, so suggestions can open before anything is typed.
 final class PropField: NSTextField {
     var onFocus: (() -> Void)?
+    /// Parts of the shown value that open something when clicked: where each sits in the text, and what it opens.
+    var targets: [(range: NSRange, open: () -> Void)] = [] { didSet { window?.invalidateCursorRects(for: self) } }
+
+    private func spans() -> [(rect: NSRect, open: () -> Void)] {
+        guard currentEditor() == nil, !targets.isEmpty, let font = font else { return [] }
+        let text = stringValue as NSString
+        func width(_ to: Int) -> CGFloat { (text.substring(to: min(to, text.length)) as NSString).size(withAttributes: [.font: font]).width }
+        return targets.map { t in
+            let x0 = 2 + width(t.range.location), x1 = 2 + width(NSMaxRange(t.range))
+            return (NSRect(x: x0, y: 0, width: min(x1, bounds.width) - x0, height: bounds.height), t.open)
+        }.filter { $0.rect.width > 0 }
+    }
+
+    /// A click on a link or a date opens it. A click anywhere else in the field edits the value, as before.
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if let hit = spans().first(where: { $0.rect.contains(p) }) { hit.open(); return }
+        super.mouseDown(with: event)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        for span in spans() { addCursorRect(span.rect, cursor: .pointingHand) }
+    }
+
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
         if ok { DispatchQueue.main.async { [weak self] in self?.onFocus?() } }
@@ -1393,6 +1506,9 @@ final class PropsView: NSView, NSTextFieldDelegate {
     var suggest: ((Prop, String, Set<String>) -> [Completion])?     // property, typed part, values already in the field
     var isLinkProp: ((Prop) -> Bool)?
     var isDateProp: ((Prop) -> Bool)?
+    var onOpenLink: ((String) -> Void)?         // a `[[link]]` in a value was clicked: its target
+    var onOpenDay: ((String) -> Bool)?          // a date was clicked; false when there is no daily note to go to
+    var canOpenDay = false
     var suggestNames: ((String, [String]) -> [Completion])?         // typed part, names this note already has
     private static let nameTag = -1                                 // the "Add property" name field
     private var datePopover: NSPopover?
@@ -1479,12 +1595,30 @@ final class PropsView: NSView, NSTextFieldDelegate {
                 field.delegate = self
                 field.onFocus = { [weak self, weak field] in if let f = field, f.stringValue.isEmpty { self?.refreshSuggestions(f) } }
                 if p.list != nil { field.textColor = Theme.link }
+                // Links in the value open their note, and a date opens that day.
+                let shown = PropsView.display(p)
+                let whole = shown as NSString
+                var targets: [(range: NSRange, open: () -> Void)] = []
+                for m in RX.link.matches(in: shown, range: NSRange(location: 0, length: whole.length)) {
+                    let target = whole.substring(with: m.range(at: 1))
+                    targets.append((m.range, { [weak self] in self?.onOpenLink?(target) }))
+                }
+                if targets.isEmpty, canOpenDay, whole.length >= 10,
+                   let d = RX.isoDate.firstMatch(in: shown, range: NSRange(location: 0, length: whole.length)), d.range.location == 0 {
+                    let day = whole.substring(with: d.range)
+                    targets.append((d.range, { [weak self] in if self?.onOpenDay?(day) != true { NSSound.beep() } }))
+                }
+                field.targets = targets
+                if !targets.isEmpty {
+                    field.textColor = Theme.link
+                    field.toolTip = "Click to open. Click beside the value to edit it."
+                }
                 field.isBordered = false
                 field.drawsBackground = false
                 field.focusRingType = .none
                 field.isEditable = p.editable || p.list != nil
                 field.placeholderString = dated ? "Empty — type a day (tomorrow, 15 dec) or pick one" : "Empty"
-                if dated { field.toolTip = p.value.isEmpty ? nil : friendlyDay(p.value) }
+                if dated, !p.value.isEmpty { field.toolTip = friendlyDay(p.value) + (targets.isEmpty ? "" : ". Click to open that day; click beside it to edit.") }
                 field.lineBreakMode = .byTruncatingTail
                 field.tag = i
                 field.target = self
@@ -1636,6 +1770,14 @@ final class PropsView: NSView, NSTextFieldDelegate {
 
     // MARK: Suggestions for a value
 
+    /// Test hook: what a click on the first link or date of that property's value does.
+    func clickTest(key: String) -> Bool {
+        guard let field = subviews.compactMap({ $0 as? PropField }).first(where: { $0.tag >= 0 && $0.tag < props.count && props[$0.tag].key == key }),
+              let first = field.targets.first else { return false }
+        first.open()
+        return true
+    }
+
     /// Test hook: clicks into a property, types, and presses Return. Returns what the list offered.
     func typeTest(key: String, typed: String) -> [String] {
         guard let field = subviews.compactMap({ $0 as? PropField }).first(where: { $0.tag >= 0 && $0.tag < props.count && props[$0.tag].key == key }),
@@ -1763,6 +1905,85 @@ struct Completion {
     let detail: String
     let insert: String
     var action: (() -> String?)? = nil      // builds the text to insert when it is not known up front
+}
+
+/// The bar of formatting buttons shown over selected text. It never takes keyboard focus, so the selection stays.
+final class FormatBar: NSObject {
+    static let shared = FormatBar()
+    private let panel: NSPanel
+    private weak var owner: OutlineTextView?
+    private static let items: [(symbol: String, tip: String, action: Selector)] = [
+        ("bold", "Bold (⌘B)", #selector(OutlineTextView.formatBold(_:))),
+        ("italic", "Italic (⌘I)", #selector(OutlineTextView.formatItalic(_:))),
+        ("strikethrough", "Strikethrough (⇧⌘X)", #selector(OutlineTextView.formatStrike(_:))),
+        ("highlighter", "Highlight (⇧⌘H)", #selector(OutlineTextView.formatHighlight(_:))),
+        ("chevron.left.forwardslash.chevron.right", "Code (⌘E)", #selector(OutlineTextView.formatCode(_:))),
+        ("link", "Link to a note (⌘K)", #selector(OutlineTextView.formatLink(_:))),
+        ("checkmark.square", "Checkbox: to do, done, none (⌘↩)", #selector(OutlineTextView.formatCheckbox(_:))),
+    ]
+
+    override init() {
+        let width = CGFloat(FormatBar.items.count) * 30 + 8
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: 32),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        super.init()
+        panel.level = .popUpMenu
+        panel.hasShadow = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.becomesKeyOnlyIfNeeded = true
+        let box = NSVisualEffectView(frame: panel.contentView!.bounds)
+        box.material = .menu
+        box.state = .active
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 8
+        box.layer?.masksToBounds = true
+        box.autoresizingMask = [.width, .height]
+        for (i, item) in FormatBar.items.enumerated() {
+            let image = NSImage(systemSymbolName: item.symbol, accessibilityDescription: item.tip)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)) ?? NSImage()
+            let b = NSButton(image: image, target: self, action: #selector(pressed(_:)))
+            b.isBordered = false
+            b.refusesFirstResponder = true
+            b.toolTip = item.tip
+            b.tag = i
+            b.contentTintColor = .labelColor
+            b.frame = NSRect(x: 4 + CGFloat(i) * 30, y: 3, width: 30, height: 26)
+            box.addSubview(b)
+        }
+        panel.contentView = box
+        NotificationCenter.default.addObserver(self, selector: #selector(scrolled), name: NSScrollView.willStartLiveScrollNotification, object: nil)
+    }
+
+    var contentView: NSView? { panel.contentView }
+    func isVisible(for view: NSView) -> Bool { panel.isVisible && owner === view }
+
+    @objc private func pressed(_ sender: NSButton) {
+        guard let view = owner, FormatBar.items.indices.contains(sender.tag) else { return }
+        _ = view.perform(FormatBar.items[sender.tag].action, with: nil)
+    }
+
+    @objc private func scrolled() { hide() }
+
+    /// `rect` is the selection on screen. The bar sits just above it, or below when there is no room.
+    func show(over rect: NSRect, owner: OutlineTextView) {
+        self.owner = owner
+        let size = panel.frame.size
+        var origin = NSPoint(x: rect.minX, y: rect.maxY + 6)
+        if let screen = owner.window?.screen?.visibleFrame {
+            if origin.y + size.height > screen.maxY { origin.y = rect.minY - size.height - 6 }
+            origin.x = min(max(origin.x, screen.minX + 4), screen.maxX - size.width - 4)
+        }
+        panel.setFrameOrigin(origin)
+        if !panel.isVisible, let window = owner.window { window.addChildWindow(panel, ordered: .above) }
+        panel.orderFront(nil)
+    }
+
+    func hide() {
+        guard panel.isVisible else { return }
+        panel.parent?.removeChildWindow(panel)
+        panel.orderOut(nil)
+    }
 }
 
 /// The suggestion list under the caret. It never takes keyboard focus, so typing continues.

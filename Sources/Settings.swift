@@ -22,6 +22,7 @@ final class Settings {
         "font": "iA Writer Quattro S", "codeFont": "", "size": "15", "lineSpacing": "1.22", "width": "medium", "theme": "system",
         "accent": "", "background": "default", "guides": "normal", "livePreview": "1", "launch": "journal", "autosave": "0.6",
         "showProps": "1", "dailyOn": "1", "datePrefix": "1", "blankProps": "Date, Category, Related", "linkDaily": "1",
+        "bulletLines": "1",
     ]
 
     init(root: URL) {
@@ -508,6 +509,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             .field("Text width", "How wide the column is", [segments(["Narrow", "Medium", "Wide", "Full"], values: ["narrow", "medium", "wide", "full"],
                                                                      current: s.get("width")) { [weak self] v in self?.look("width", v) }]),
             .field("Hide markdown symbols", "They show on the line you are editing", [toggle("livePreview", structural: false)]),
+            .field("Every new line is a bullet", "Return after a paragraph or a heading starts a bullet", [toggle("bulletLines", structural: false)]),
             .header("Colours"),
             .field("Theme", nil, [segments(["Light", "Dark", "Match the Mac"], values: ["light", "dark", "system"], current: s.get("theme")) { [weak self] v in
                 self?.look("theme", v)
