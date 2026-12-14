@@ -174,6 +174,8 @@ func enterStartsBullet(_ s: NSString, sel: NSRange, li: LineInfo) -> Edit? {
 
 /// Puts a mark (`**`, `*`, `~~`, `==`, a backtick, `[[ ]]`) around the selection, or takes it off when it is already there.
 /// With nothing selected it leaves an empty pair with the caret inside.
+/// A selection that takes in a bullet, a checkbox, a heading's `#` or a line ending is marked line by line, around the
+/// words only: the marks never swallow what makes the line a bullet, and never run over a line break.
 func wrapEdit(_ s: NSString, sel: NSRange, open: String, close: String) -> Edit {
     let o = (open as NSString).length, c = (close as NSString).length
     func has(_ at: Int, _ text: String) -> Bool {
@@ -188,19 +190,79 @@ func wrapEdit(_ s: NSString, sel: NSRange, open: String, close: String) -> Edit 
         let three = two && (outer < at ? outer - 1 >= 0 && s.character(at: outer - 1) == 42 : outer + 1 < s.length && s.character(at: outer + 1) == 42)
         return !two || three
     }
-    var r = sel
-    while r.length > 0, s.character(at: r.location) == 32 { r.location += 1; r.length -= 1 }      // leave outer spaces outside the marks
-    while r.length > 0, s.character(at: NSMaxRange(r) - 1) == 32 { r.length -= 1 }
-    let inner = s.substring(with: r)
-    if lone(r.location - o, open, outer: r.location - o - 1), lone(NSMaxRange(r), close, outer: NSMaxRange(r) + c) {       // marks just outside
-        return Edit(range: NSRange(location: r.location - o, length: r.length + o + c), text: inner,
-                    select: NSRange(location: r.location - o, length: r.length))
+    if sel.length == 0 {
+        return Edit(range: sel, text: open + close, select: NSRange(location: sel.location + o, length: 0))
     }
-    if r.length >= o + c, inner.hasPrefix(open), inner.hasSuffix(close), open != "*" || !inner.hasPrefix("**") || inner.hasPrefix("***") {
-        let bare = (inner as NSString).substring(with: NSRange(location: o, length: r.length - o - c))
-        return Edit(range: r, text: bare, select: NSRange(location: r.location, length: r.length - o - c))
+    // The words of each selected line: after the bullet, checkbox, heading or quote mark, before a trailing block id.
+    var parts: [NSRange] = []
+    var loc = sel.location
+    while loc < NSMaxRange(sel) {
+        let li = lineInfo(s, loc)
+        let line = s.substring(with: li.content) as NSString
+        var from = li.isItem ? li.textStart : li.content.location + (li.lead as NSString).length
+        if !li.isItem, let m = RX.head.firstMatch(in: line as String, range: NSRange(location: 0, length: line.length)) {
+            from = li.content.location + NSMaxRange(m.range)
+        } else if !li.isItem {
+            while from < NSMaxRange(li.content), s.character(at: from) == 62 || s.character(at: from) == 32 { from += 1 }      // "> "
+        }
+        var to = NSMaxRange(li.content)
+        if let m = RX.blockId.firstMatch(in: line as String, range: NSRange(location: 0, length: line.length)) { to = li.content.location + m.range.location }
+        var a = max(from, sel.location), b = min(to, NSMaxRange(sel))
+        while a < b, s.character(at: a) == 32 || s.character(at: a) == 9 { a += 1 }
+        while b > a, s.character(at: b - 1) == 32 || s.character(at: b - 1) == 9 { b -= 1 }
+        if b > a { parts.append(NSRange(location: a, length: b - a)) }
+        let next = NSMaxRange(li.range)
+        if next <= loc { break }
+        loc = next
     }
-    return Edit(range: r, text: open + inner + close, select: NSRange(location: r.location + o, length: r.length))
+    guard !parts.isEmpty else { return Edit(range: NSRange(location: sel.location, length: 0), text: "", select: sel) }
+    // How each part is marked now: 1 = marks just outside the selection, 2 = marks at the edges inside it, 0 = not marked.
+    func state(_ r: NSRange) -> Int {
+        if lone(r.location - o, open, outer: r.location - o - 1), lone(NSMaxRange(r), close, outer: NSMaxRange(r) + c) { return 1 }
+        let inner = s.substring(with: r)
+        if r.length >= o + c, inner.hasPrefix(open), inner.hasSuffix(close), open != "*" || !inner.hasPrefix("**") || inner.hasPrefix("***") { return 2 }
+        return 0
+    }
+    let states = parts.map(state)
+    let remove = !states.contains(0)
+    // Work on the stretch from the first part to the last, back to front so earlier places stay put.
+    let first = parts[0].location - (remove && states[0] == 1 ? o : 0)
+    let lastPart = parts[parts.count - 1]
+    let end = NSMaxRange(lastPart) + (remove && states[states.count - 1] == 1 ? c : 0)
+    var out = s.substring(with: NSRange(location: first, length: end - first)) as NSString
+    var newStart = 0, newEnd = 0
+    for (i, r) in parts.enumerated().reversed() {
+        let a = r.location - first
+        var startShift = 0
+        if remove, states[i] == 1 {
+            out = out.replacingCharacters(in: NSRange(location: a + r.length, length: c), with: "") as NSString
+            out = out.replacingCharacters(in: NSRange(location: a - o, length: o), with: "") as NSString
+            startShift = -o
+            if i == parts.count - 1 { newEnd = a - o + r.length }
+        } else if remove {
+            out = out.replacingCharacters(in: NSRange(location: a + r.length - c, length: c), with: "") as NSString
+            out = out.replacingCharacters(in: NSRange(location: a, length: o), with: "") as NSString
+            if i == parts.count - 1 { newEnd = a + r.length - o - c }
+        } else if states[i] == 0 {
+            out = out.replacingCharacters(in: NSRange(location: a + r.length, length: 0), with: close) as NSString
+            out = out.replacingCharacters(in: NSRange(location: a, length: 0), with: open) as NSString
+            startShift = o
+            if i == parts.count - 1 { newEnd = a + o + r.length }
+        } else if i == parts.count - 1 {
+            newEnd = a + r.length
+        }
+        if i == 0 { newStart = a + startShift }
+        else if i < parts.count - 1 || true {
+            // Everything changed in this part moves the end of the selection, which was measured from the last part.
+            let grew = remove ? -(o + c) : (states[i] == 0 ? o + c : 0)
+            if i != parts.count - 1 { newEnd += grew }
+        }
+    }
+    if parts.count > 1 {    // the first part's own change moves the end too
+        newEnd += remove ? -(o + c) : (states[0] == 0 ? o + c : 0)
+    }
+    return Edit(range: NSRange(location: first, length: end - first), text: out as String,
+                select: NSRange(location: first + newStart, length: max(0, newEnd - newStart)))
 }
 
 /// The checkbox of the line at the caret, one step on: no box -> `[ ]` -> `[x]` -> no box. A plain line becomes a bullet first.
@@ -1489,6 +1551,20 @@ func runSelfTest() -> Bool {
     check("italic off inside bold", wrap("a ***word*** b", 5, 4, "*"), "a **word** b")
     check("empty pair", wrap("ab", 1, 0, "=="), "a====b")
     check("link on", wrap("see Other note", 4, 10, "[[", "]]"), "see [[Other note]]")
+    check("whole bullet line, break included", wrap("- one\n- two", 0, 6, "~~"), "- ~~one~~\n- two")
+    check("bullet and checkbox stay outside", wrap("\t- [ ] call bank", 0, 16, "~~"), "\t- [ ] ~~call bank~~")
+    check("two lines marked one by one", wrap("- one\n- two", 0, 11, "~~"), "- ~~one~~\n- ~~two~~")
+    check("two lines unmarked together", wrap("- ~~one~~\n- ~~two~~", 0, 19, "~~"), "- one\n- two")
+    check("mixed lines get the missing marks", wrap("- ~~one~~\n- two", 0, 15, "~~"), "- ~~one~~\n- ~~two~~")
+    check("heading mark stays outside", wrap("## Plan", 0, 7, "**"), "## **Plan**")
+    check("block id stays outside", wrap("- call ^ab12cd", 2, 12, "=="), "- ==call== ^ab12cd")
+    func picked(_ t: String, _ a: Int, _ n: Int) -> String {
+        let e = wrapEdit(t as NSString, sel: NSRange(location: a, length: n), open: "~~", close: "~~")
+        return (applyEdit(t, e) as NSString).substring(with: e.select)
+    }
+    check("selection after one line", picked("- one\n- two", 0, 6), "one")
+    check("selection after two lines", picked("- one\n- two", 0, 11), "one~~\n- ~~two")
+    check("selection after unmarking two lines", picked("- ~~one~~\n- ~~two~~", 0, 19), "one\n- two")
     check("spaces stay outside", wrap("a word b", 1, 6, "~~"), "a ~~word~~ b")
     func box(_ t: String, _ at: Int) -> String { applyEdit(t, taskEdit(t as NSString, sel: NSRange(location: at, length: 0))) }
     check("checkbox on a bullet", box("\t- call", 5), "\t- [ ] call")

@@ -692,6 +692,14 @@ final class Vault {
 
 final class PageView: NSView, NSTextViewDelegate {
     override var isFlipped: Bool { true }
+
+    /// The collapse arrows hang to the left of the page's own area, so a click there would miss the page and its text. Let it through.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let hit = super.hitTest(point) { return hit }
+        guard !isHidden, !text.isHidden, let up = superview else { return nil }
+        let local = convert(point, from: up)
+        return text.frame.contains(local) ? text.hitTest(local) : nil
+    }
     let note: Note
     weak var app: AppController?
     private let journal: Bool
@@ -1867,6 +1875,48 @@ final class AppController: NSObject, NSApplicationDelegate, NSOutlineViewDataSou
         if let key = argument("--propclick-test") {     // clicks the first link or date shown in that property's value
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 print("clicked:", self.pages.first?.propClickTest(key: key) ?? false, "now showing:", self.pages.first?.note.name ?? "")
+            }
+        }
+        if let spec = argument("--bar-test") {          // "Button=line text": selects that whole line as a triple-click does, then clicks the bar's button
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                let parts = spec.components(separatedBy: "=")
+                guard parts.count == 2, let page = self.pages.first else { return }
+                let t = page.text
+                self.window.makeFirstResponder(t)
+                let s = t.string as NSString
+                let r = s.range(of: parts[1])
+                guard r.location != NSNotFound else { print("not found"); return }
+                t.setSelectedRange(s.lineRange(for: r))
+                t.refreshFormatBar()
+                print("bar pressed:", FormatBar.shared.press(parts[0]))
+                page.save()
+            }
+        }
+        if let line = argument("--click-arrow") {       // a real mouse click on that line's collapse arrow, sent through the window
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                guard let t = self.pages.first?.text, let p = t.arrowPoint(lineContaining: line) else { print("no arrow for:", line); return }
+                let start = (t.string as NSString).lineRange(for: (t.string as NSString).range(of: line)).location
+                let was = t.isFolded(at: start)
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    if let e = NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                  windowNumber: self.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+                        // What the window does with a click: find the view under the pointer and hand it the event.
+                        let under = self.window.contentView?.superview?.hitTest(p) ?? self.window.contentView?.hitTest(p)
+                        if type == .leftMouseDown { under?.mouseDown(with: e) } else { under?.mouseUp(with: e) }
+                    }
+                }
+                print("hit view:", self.window.contentView?.hitTest(p).map { String(describing: type(of: $0)) } ?? "nil", "folded before:", was, "after click:", t.isFolded(at: start))
+            }
+        }
+        if let line = argument("--fold-line") {         // collapses the line that contains this text, as its arrow does
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                guard let t = self.pages.first?.text else { return }
+                let r = (t.string as NSString).range(of: line)
+                guard r.location != NSNotFound else { print("not found:", line); return }
+                let start = (t.string as NSString).lineRange(for: r).location
+                t.setFold(at: start, folded: true)
+                print("folded:", t.isFolded(at: start))
+                self.relayout()
             }
         }
         if let q = argument("--search-test") {          // types into the sidebar search

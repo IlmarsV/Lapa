@@ -423,7 +423,17 @@ final class OutlineTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerD
         let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
         let at = lm.location(forGlyphAt: g)
         let origin = textContainerOrigin
-        return NSRect(x: origin.x + frag.minX + at.x - 16, y: origin.y + frag.minY + (frag.height - 14) / 2, width: 12, height: 14)
+        // Level with the middle of the line's letters, whatever space the line has above it (a heading has plenty).
+        let font = ts.attribute(.font, at: min(c, ts.length - 1), effectiveRange: nil) as? NSFont ?? Theme.font
+        return NSRect(x: origin.x + frag.minX + at.x - 16, y: origin.y + frag.minY + at.y - font.xHeight / 2 - 7, width: 12, height: 14)
+    }
+
+    /// Test hook: the middle of the collapse arrow of the line containing this text, in window coordinates.
+    func arrowPoint(lineContaining text: String) -> NSPoint? {
+        let s = string as NSString
+        let r = s.range(of: text)
+        guard r.location != NSNotFound, let box = foldArrowRect(lineAt: s.lineRange(for: r).location) else { return nil }
+        return convert(NSPoint(x: box.midX, y: box.midY), to: nil)
     }
 
     static func make() -> OutlineTextView {
@@ -1770,11 +1780,16 @@ final class PropsView: NSView, NSTextFieldDelegate {
 
     // MARK: Suggestions for a value
 
-    /// Test hook: what a click on the first link or date of that property's value does.
+    /// Test hook: a mouse click on the first link or date of that property's value, found and delivered the way the window does it.
     func clickTest(key: String) -> Bool {
         guard let field = subviews.compactMap({ $0 as? PropField }).first(where: { $0.tag >= 0 && $0.tag < props.count && props[$0.tag].key == key }),
-              let first = field.targets.first else { return false }
-        first.open()
+              !field.targets.isEmpty, let window = window else { return false }
+        let p = field.convert(NSPoint(x: 14, y: field.bounds.midY), to: nil)
+        guard let under = window.contentView?.superview?.hitTest(p) ?? window.contentView?.hitTest(p),
+              let e = NSEvent.mouseEvent(with: .leftMouseDown, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                         windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return false }
+        print("click lands on:", type(of: under))
+        under.mouseDown(with: e)
         return true
     }
 
@@ -1964,6 +1979,13 @@ final class FormatBar: NSObject {
     }
 
     @objc private func scrolled() { hide() }
+
+    /// Test hook: presses the bar's button with this tooltip start ("Strikethrough"), as a click does.
+    func press(_ name: String) -> Bool {
+        guard panel.isVisible, let b = panel.contentView?.subviews.compactMap({ $0 as? NSButton }).first(where: { ($0.toolTip ?? "").hasPrefix(name) }) else { return false }
+        b.performClick(nil)
+        return true
+    }
 
     /// `rect` is the selection on screen. The bar sits just above it, or below when there is no room.
     func show(over rect: NSRect, owner: OutlineTextView) {
